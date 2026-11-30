@@ -155,3 +155,15 @@ def test_a_stopped_workflow_is_reported_apart_from_errors(sweep, tmp_path, monke
     assert sum(c["errors"] for c in conditions) == 0
     text = (tmp_path / "report" / "REPORT.md").read_text()
     assert "0 with errors or incomplete traces, 1 more whose workflow stopped" in text
+
+
+def test_latex_tables_for_the_final_report(sweep, tmp_path):
+    build(sweep, tmp_path / "report")
+    tex = (tmp_path / "report" / "tables.tex").read_text()
+    assert [l for l in ("tab:outcome", "tab:pairs", "tab:work", "tab:overhead") if l in tex] == \
+        ["tab:outcome", "tab:pairs", "tab:work", "tab:overhead"]
+    assert tex.count(r"\begin{table*}") == tex.count(r"\end{table*}") == 4
+    assert "full restart" in tex and "P$\\to$E" in tex and "R$\\to$P" in tex
+    import re
+    body = [re.sub(r"\\label\{[^}]*\}", "", l) for l in tex.splitlines() if not l.startswith("%")]
+    assert not any(re.search(r"(?<!\\)_", l) for l in body)  # every underscore escaped for LaTeX
