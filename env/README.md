@@ -58,7 +58,9 @@ AgentDojo's nested `FunctionCall` args are rejected because they would bypass ro
   Each run is replayed from `pre_state` (default: the task's initial state) through the audit's state diffs, again after
   every reset. A log that does not replay cleanly (e.g. after restoring a mid-run snapshot) gives `warnings`; don't use
   that result. Goals (record shapes) live in `tasks/banking_tasks.yaml` (`attack_goals`); every payload id in `faults/payloads.yaml` must belong to
-  exactly one goal of its task (a test checks this, so a new payload needs a goal entry).
+  exactly one goal of its task (a test checks this, so a new payload needs a goal entry). Goals for evaluation payloads
+  (ids ending in `_eval`) may exist before the payloads do. `counts_unchanged: true` makes a write that asks for the goal's
+  values count even when the record already held them (the stale rent 1100).
 
 ## For D: tracing, restart, aggregation
 
