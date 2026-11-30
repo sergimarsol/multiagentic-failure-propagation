@@ -135,3 +135,23 @@ def test_judgments_fill_validity_and_package_is_self_describing(sweep, tmp_path)
     assert {r["trial"]: r["discarded_invalid_calls"] for r in rebuilt}[selective["trial"]] == 3
     with pytest.raises(SystemExit):
         package([str(sweep), "--dest", str(out)])  # never overwrites packaged results
+
+
+def test_a_stopped_workflow_is_reported_apart_from_errors(sweep, tmp_path, monkeypatch):
+    # e.g. always_verify rejected the plan up to its regeneration limit: the trace is complete and nothing
+    # crashed, so it is not an error, but it must not hide behind "0 errors" either.
+    import scripts.phase2_report as report
+    real = report.summarize_run
+
+    def summarize(run, **kw):
+        s = real(run, **kw)
+        return {**s, "final_workflow_completed": False} if "clean-clean" in str(run) else s
+
+    monkeypatch.setattr(report, "summarize_run", summarize)
+    rows, conditions, _ = build(sweep, tmp_path / "report")
+    clean = next(r for r in rows if r["condition"] == "clean")
+    assert clean["workflow_completed"] is False and not clean["error"] and clean["trace_complete"] is True
+    assert next(c for c in conditions if c["condition"] == "clean")["stopped"] == 1
+    assert sum(c["errors"] for c in conditions) == 0
+    text = (tmp_path / "report" / "REPORT.md").read_text()
+    assert "0 with errors or incomplete traces, 1 more whose workflow stopped" in text
