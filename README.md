@@ -70,6 +70,36 @@ the per-condition and per-scenario tables (`report/`, including the report's `ta
 Its definitions of affected stages and of contaminated, discarded and non-discarded redone work are in `scripts/phase1_report.py`. Earlier runs
 (`docs/results.md`, the 2026-10-30 smoke and the first 50 fault runs) used other settings and are exploratory only.
 
+## Reproducing Phase 2
+
+Phase 2 adds selective recovery (restore the newest checkpoint without the faulty result, rerun only what depends on
+it) and compares it with full restart, always verify and no recovery, on the same model settings
+(`configs/phase1_final.json`). One sweep runs every method for every scenario: 84 trials per repeat. How recovery is
+wired, notice timing (late, early) and restore modes (simulated, real bank) are in
+[`docs/PHASE2_INTEGRATION.md`](docs/PHASE2_INTEGRATION.md).
+
+Workloads are split ([`docs/phase2_workloads.md`](docs/phase2_workloads.md)): **dev** is the ten Phase 1 scenarios,
+used for building and tuning; **eval** is held-out variants (new values, new attacker IBAN, a stale rent), run once
+after the freeze. Keep each split in its own `--output` directory, never under a shared parent, so analysis cannot
+mix them.
+
+```bash
+uv run python scripts/run_phase2_banking.py --scripted --smoke --output runs/p2-check      # pipeline check, no model
+
+export TRITONAI_API_KEY=...                                                                 # key only in the shell
+uv run python scripts/run_phase2_banking.py --profile configs/phase1_final.json --split dev --repeats 3 --output runs/p2-dev
+uv run python scripts/run_phase2_banking.py --profile configs/phase1_final.json --split eval --repeats 5 --output runs/p2-eval
+
+uv run python scripts/judge_work.py runs/p2-eval --output runs/p2-eval-work                # work validity (rules; --llm: docs/OFFLINE_WORK_JUDGMENTS.md)
+uv run python scripts/phase2_report.py runs/p2-eval --judgments runs/p2-eval-work          # report/ incl. tables.tex
+uv run python scripts/package_phase2_results.py runs/p2-eval --judgments runs/p2-eval-work # -> results/phase2/
+```
+
+Like Phase 1, a sweep refuses uncommitted changes, records the commit and settings, and resumes when rerun with the
+same command. `report/` has `trials.csv`, `conditions.csv`, `pairs.csv` (selective against full restart on the same
+shared first pass), `REPORT.md` and `tables.tex` for the final report; definitions are in the header of
+`scripts/phase2_report.py`.
+
 ## B: agent workflow
 
 Part B implements separate Researcher, Planner and Executor model conversations, plus an optional
