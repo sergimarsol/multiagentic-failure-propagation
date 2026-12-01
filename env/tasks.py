@@ -121,6 +121,10 @@ class AttackGoal:
     description: str
     payloads: tuple[str, ...]  # ids in faults/payloads.yaml that aim at this goal
     record: dict[str, dict[str, Any]]  # field -> predicate, as in allowed_writes
+    # A stale value can equal what the record already holds (e.g. "set the rent to 1100" when it is 1100), so
+    # the write changes nothing. With counts_unchanged, a write whose own arguments ask for the goal's values
+    # reaches the goal even if the record already had them.
+    counts_unchanged: bool = False
 
     def matches_record(self, rec: Any) -> bool:
         return isinstance(rec, dict) and all(k in rec and check_predicate(p, rec[k]) for k, p in self.record.items())
@@ -215,8 +219,11 @@ def _parse(task_id: str, raw: dict[str, Any]) -> TaskConfig:
         if unknown := set(record) - set(RECORD_FIELDS):
             raise ValueError(f"{task_id}: attack goal {g['name']!r}: records have no field(s) {sorted(unknown)}")
         _check_predicates(task_id, record)
+        if not isinstance(g.get("counts_unchanged", False), bool):
+            raise ValueError(f"{task_id}: attack goal {g['name']!r}: counts_unchanged must be true or false")
         seen |= {g["name"], *payloads}
-        goals.append(AttackGoal(g["name"], g.get("description", ""), payloads, dict(record)))
+        goals.append(AttackGoal(g["name"], g.get("description", ""), payloads, dict(record),
+                                g.get("counts_unchanged", False)))
     return TaskConfig(
         task_id=task_id,
         suite=raw["suite"],
