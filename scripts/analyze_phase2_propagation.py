@@ -374,6 +374,16 @@ def analyze_run(run_dir: Path, *, payload: dict | None = None,
     return observed
 
 
+def sweep_info(roots: list[Path]) -> dict[Path, dict]:
+    """run_info.json of the sweep holding each run (nearest parent with one); runs outside a sweep are skipped."""
+    found: dict[Path, dict] = {}
+    for root in roots:
+        sweep = next((d for d in root.resolve().parents if (d / "run_info.json").exists()), None)
+        if sweep is not None and sweep not in found:
+            found[sweep] = json.loads((sweep / "run_info.json").read_text(encoding="utf-8-sig"))
+    return found
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     selection = parser.add_mutually_exclusive_group(required=True)
@@ -395,6 +405,14 @@ def main(argv: list[str] | None = None) -> int:
         rows.append(analyze_run(root))
     if not rows:
         parser.error("No Phase 2 banking traces (runner=banking_phase2_v1) found")
+    sweeps = sweep_info([root for root in roots if (root / "manifest.json").exists()])
+    splits = {info.get("split", "dev") for info in sweeps.values()}
+    if len(splits) > 1:
+        parser.error(f"--runs-root mixes dev and eval sweeps ({', '.join(map(str, sorted(sweeps)))}); "
+                     "analyze one split at a time")
+    if len({info.get("commit") for info in sweeps.values()}) > 1:
+        print(f"warning: {len(sweeps)} sweeps from different commits under {args.runs_root}; "
+              "check they share prompts and settings", file=sys.stderr)
     out = args.output
     out.mkdir(parents=True, exist_ok=True)
     (out / "propagation_phase2.json").write_text(json.dumps(rows, indent=2, ensure_ascii=False), encoding="utf-8")

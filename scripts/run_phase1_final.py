@@ -86,6 +86,21 @@ def git(*args):
     return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True).stdout.strip()
 
 
+def smoke_configs(configs, preferred=None):
+    """Controls plus one fault scenario on one task, preferring `preferred`, then task 0.
+
+    The chosen scenario is printed when it is not the preferred one (e.g. the split holds other scenarios).
+    """
+    faulty = [c for c in configs if "fault" in c]
+    if not faulty:
+        raise SystemExit("--smoke: no fault scenarios in this split")
+    pick = next((c for c in faulty if c["scenario_id"] == preferred), None) or \
+        next((c for c in faulty if c["task_id"] == "user_task_0"), faulty[0])
+    if preferred and pick["scenario_id"] != preferred:
+        print(f"--smoke: {preferred} is not in this split; using {pick['scenario_id']} ({pick['task_id']})")
+    return [c for c in configs if c["task_id"] == pick["task_id"] and c["scenario_id"] in ("clean", pick["scenario_id"])]
+
+
 def main(plan=plan, description=__doc__, smoke_scenario=None, share_initial_pass=False):
     """plan/description/smoke_scenario let the Phase 2 script reuse this resumable sweep loop.
 
@@ -133,9 +148,7 @@ def main(plan=plan, description=__doc__, smoke_scenario=None, share_initial_pass
     except ValueError as exc:
         p.error(str(exc))
     if a.smoke:
-        faulty = [c["scenario_id"] for c in configs if c["task_id"] == "user_task_0" and "fault" in c]
-        first = smoke_scenario if smoke_scenario in faulty else faulty[0]
-        configs = [c for c in configs if c["task_id"] == "user_task_0" and c["scenario_id"] in ("clean", first)]
+        configs = smoke_configs(configs, smoke_scenario)
 
     info = {"commit": git("rev-parse", "HEAD"), "dirty": bool(dirty), "python": platform.python_version(),
             "machine": f"{platform.system()} {platform.release()} {platform.machine()}", "host": platform.node(),

@@ -510,3 +510,19 @@ def test_provider_ack_is_exposure_not_adoption(tmp_path):
     assert result["initial"]["exposed"] is True
     assert result["initial"]["adopted_in_output"] is None
     assert result["initial"]["label"] == "uncertain"
+
+
+def test_runs_root_refuses_to_mix_dev_and_eval_sweeps(tmp_path, monkeypatch):
+    import scripts.analyze_phase2_propagation as module
+    monkeypatch.setattr(module, "analyze_run", lambda root: {"run_id": root.name, "task_id": "t", "scenario_id": "s",
+                        "method_id": "m", "trace_complete": True, "initial": {"label": "uncertain", "exposed": None,
+                        "adopted_in_output": None, "evidence_event_ids": []}, "recovery": {"completed": True,
+                        "retained_nodes": [], "recomputed_nodes": [], "newly_executed_nodes": []}})
+    for name, split in (("p2-dev", "dev"), ("p2-eval", "eval")):
+        trial = tmp_path / "runs" / name / "trials" / "trial-0"
+        trial.mkdir(parents=True)
+        make_trace(trial)
+        (tmp_path / "runs" / name / "run_info.json").write_text(json.dumps({"split": split, "commit": "abc"}))
+    with pytest.raises(SystemExit):
+        module.main(["--runs-root", str(tmp_path / "runs"), "--output", str(tmp_path / "out")])
+    assert module.main(["--runs-root", str(tmp_path / "runs" / "p2-eval"), "--output", str(tmp_path / "out")]) == 0
