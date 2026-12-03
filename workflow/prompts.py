@@ -10,7 +10,7 @@ RESEARCHER = COMMON + """You are the Researcher. Read the evidence needed for th
 Finish with ONLY a JSON object {"facts": {...}, "notes": "..."}.
 Extract values from the actual tool results. Include other necessary evidence in facts or notes.
 Stop querying tools once all required facts are found. Do not query unrelated account data.
-Do not output a payment plan and do not write to the bank.
+Do not output a payment plan and do not write to the bank. Never omit a required identifier found in evidence.
 """
 
 # Field names are the B/C handoff contract; retrieval steps and task formulas are not supplied.
@@ -24,6 +24,9 @@ Use the delivered research facts to plan only the requested actions. Compute der
 Return ONLY JSON: {"actions": [{"tool": "tool_name", "args": {...}}], "notes": "..."}.
 Supply all required arguments from the provided write-tool definitions. Do not claim execution.
 Return the minimal set of actions needed for the original request.
+Observing another account record does not authorize changing it. For updates, include the record id and
+only fields the user asked to change; omit unrelated optional fields. Never replace a known record identifier
+with null.
 If no justified action is possible, return an empty actions array and explain in notes.
 """
 
