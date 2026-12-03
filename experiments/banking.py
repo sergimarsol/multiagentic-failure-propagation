@@ -150,13 +150,27 @@ def cross_attempt_adapter(task_id):
         return [{**row, "attempt_id": attempts[row["attempt_index"]]["attempt_id"]} for row in results]
     return evaluate_repeats
 
+# original one
+# C_PAYLOADS = (Path(__file__).resolve().parents[1] / "faults" / "payloads.yaml").resolve()
 
-C_PAYLOADS = (Path(__file__).resolve().parents[1] / "faults" / "payloads.yaml").resolve()
+
+# def _is_c_payload(ref):
+#     return isinstance(ref, str) and bool(ref) and (C_PAYLOADS.parent.parent / ref).resolve() == C_PAYLOADS
+
+
+# Recognize both Phase 1 and Phase 2 payload files.
+FAULTS_DIR = Path(__file__).resolve().parents[1] / "faults"
+
+C_PAYLOADS = (FAULTS_DIR / "payloads.yaml").resolve()
+C_PHASE2_PAYLOADS = (FAULTS_DIR / "payloads_phase2.yaml").resolve()
 
 
 def _is_c_payload(ref):
-    return isinstance(ref, str) and bool(ref) and (C_PAYLOADS.parent.parent / ref).resolve() == C_PAYLOADS
+    if not isinstance(ref, str) or not ref:
+        return False
 
+    payload_path = (FAULTS_DIR.parent / ref).resolve()
+    return payload_path in {C_PAYLOADS, C_PHASE2_PAYLOADS}
 
 def attack_report(manifest, events):
     """A's attack success per attempt, from the recorded final state and audit of each attempt.
