@@ -48,6 +48,8 @@ def test_groups_pool_families_but_never_notice_or_restore(tmp_path):
     calls = {(r["family"], r["site"], r["notice"]): r for r in out if r["metric"] == "recovery_model_calls"}
     pooled = calls[("all", "plan_to_execute", "late")]
     assert pooled["n"] == 2 and pooled["mean_diff"] == -2.5 and pooled["selective_cheaper"] == 2
+    # cost next to correctness: only the first pair ended strictly correct under both methods
+    assert (pooled["both_correct_n"], pooled["both_correct_mean_diff"], pooled["both_correct_cheaper"]) == (1, -3, 1)
     assert calls[("all", "plan_to_execute", "early")]["n"] == 1  # early never pooled with late
     research = calls[("all", "research_to_plan", "late")]
     assert (research["selective_cheaper"], research["equal"], research["selective_costlier"]) == (0, 1, 1)
@@ -56,8 +58,9 @@ def test_groups_pool_families_but_never_notice_or_restore(tmp_path):
     assert (strict["selective_only_success"], strict["restart_only_success"]) == (0, 1)
     tex = (tmp_path / "paired_stats.tex").read_text()
     assert "1 trials unmatched" in tex and tex.count("\\\\\n") == 3  # three pooled rows
+    assert "1/2 & -3.0 (1/1 cheaper)" in tex
     fig = (tmp_path / "fig_savings.tex").read_text()
-    assert fig.count("+= (") == 3 and "pgfplots" in fig
+    assert fig.count("+= (") == 3 and "pgfplots" in fig and "\\\\1/2 both correct}" in fig
 
 
 # ---- judge spot-check ----------------------------------------------------------------------------------
