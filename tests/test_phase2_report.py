@@ -1,6 +1,7 @@
 """Phase 2 work categories, report and packaging on scripted Banking recovery traces."""
 import csv
 import json
+import shutil
 import subprocess
 import sys
 
@@ -10,6 +11,7 @@ from experiments.work_judgments import LLMJudge, analyze_work
 from experiments.workflow_bridge import execute_workflow, workflow_batch
 from scripts.package_phase2_results import main as package
 from scripts.phase2_report import build
+from scripts import spot_check_judgments
 from tests.test_banking_selective import LATE, EARLY, config, factory
 from tests.test_work_judgments import ScriptedJudge
 
@@ -135,6 +137,28 @@ def test_judgments_fill_validity_and_package_is_self_describing(sweep, tmp_path)
     assert {r["trial"]: r["discarded_invalid_calls"] for r in rebuilt}[selective["trial"]] == 3
     with pytest.raises(SystemExit):
         package([str(sweep), "--dest", str(out)])  # never overwrites packaged results
+
+
+def test_package_with_judgments_and_spot_check_publishes_no_home_paths(sweep, tmp_path, tmp_path_factory, monkeypatch):
+    # Everything under a fake HOME, judgments next to the sweep with the sweep's path as a prefix.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    local = tmp_path / "runs" / "phase2"
+    shutil.copytree(sweep, local)
+    judged = tmp_path / "runs" / "phase2-work"
+    done = subprocess.run([sys.executable, "scripts/judge_work.py", str(local), "--output", str(judged)],
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert str(tmp_path) in (judged / "index.json").read_text()
+    spot_check_judgments.sample(judged, 2, 0, local / "report" / "spot-check")
+    out = tmp_path_factory.mktemp("package") / "results"  # README names --dest itself: keep it outside HOME
+    package([str(local), "--dest", str(out), "--judgments", str(judged)])
+    index = json.loads((out / "work_judgments" / "index.json").read_text())
+    assert all(r["output"].startswith("work_judgments/run_") for r in index if r["status"] == "complete")
+    assert all(r["source"].startswith("trials/") for r in index)
+    assert json.loads((out / "report" / "spot-check" / "key.json").read_text())["source"] == "work_judgments"
+    assert not [f for f in out.rglob("*") if f.is_file() and str(tmp_path) in f.read_text(errors="ignore")]
+    rebuilt = build(out, tmp_path / "rebuilt", out / "work_judgments")[0]
+    assert len(rebuilt) == 7
 
 
 def test_a_stopped_workflow_is_reported_apart_from_errors(sweep, tmp_path, monkeypatch):

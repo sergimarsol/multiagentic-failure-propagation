@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import random
 from pathlib import Path
 import sys
 
@@ -10,6 +11,30 @@ sys.path.insert(0, str(ROOT))
 from experiments.judge_cache import JudgeCache, seed_cache
 from experiments.work_judgments import LLMJudge, REFERENCE, analyze_work
 from workflow.client import ModelConfig, OpenAICompatibleClient
+
+
+def judging_order(runs, seed=0):
+    """Trials of one (task, scenario, repeat) together, so their shared first pass is judged once and
+    reused, and both methods of a pair are judged before the next group. Groups, and trials within a
+    group, go in seeded random order, so a --max-judge-calls cutoff does not systematically leave later
+    scenarios or one method (selective sorts after full_restart) unjudged."""
+    groups = {}
+    for run in runs:
+        try:
+            config = json.loads((run.parent / "result_0000.json").read_text())["config"]
+            key = (config["task_id"], config["scenario_id"], str(config["repeat_index"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            key = (run.parent.name,)
+        groups.setdefault(key, []).append(run)
+    rng = random.Random(seed)
+    order = sorted(groups)
+    rng.shuffle(order)
+    out = []
+    for key in order:
+        members = sorted(groups[key])
+        rng.shuffle(members)
+        out += members
+    return out
 
 
 def main():
@@ -29,6 +54,7 @@ def main():
     p.add_argument("--max-packet-chars", type=int, default=80000)
     p.add_argument("--judge-max-tokens", type=int, default=1024)
     p.add_argument("--judge-timeout", type=float, default=120)
+    p.add_argument("--order-seed", type=int, default=0, help="seed for the order trials are judged in")
     a = p.parse_args()
     source, out = a.source.resolve(), a.output.resolve()
     if out.exists() or out == source or source in out.parents or out in source.parents:
@@ -38,8 +64,8 @@ def main():
     if (source / "manifest.json").is_file():
         runs = [source]
     elif (source / "trials").is_dir():
-        runs = sorted(r for r in (source / "trials").glob("*/run_0000")
-                      if (r.parent / "result_0000.json").exists())
+        runs = judging_order(sorted(r for r in (source / "trials").glob("*/run_0000")
+                                    if (r.parent / "result_0000.json").exists()), a.order_seed)
     else:
         p.error("expected a run or a final sweep containing trials/")
     if not runs:
@@ -80,6 +106,8 @@ def main():
             index.append({"source": str(run), "status": "error", "error_type": type(exc).__name__})
         (out / "index.json").write_text(json.dumps(index, indent=2) + "\n")
     if judge:
+        new, reused = sum(not c.get("cache_hit") for c in judge.calls), sum(bool(c.get("cache_hit")) for c in judge.calls)
+        print(f"judge: {new} new calls (cap {judge.max_calls}), {reused} reused from cache or identical work")
         (out / "all_judge_calls.json").write_text(json.dumps(judge.calls, indent=2, ensure_ascii=False) + "\n")
     print(f"{len(index)} source runs; {sum(r['status']=='error' for r in index)} errors; output: {out}")
     return int(any(r["status"] == "error" for r in index))

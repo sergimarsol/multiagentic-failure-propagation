@@ -8,12 +8,20 @@
 
 `sample` takes only agent stages the judge labelled valid or invalid (unknown is not a claim to check;
 controller setup is not agent work), spread
-over verdicts, stages and judgment sources (rule or LLM) with a fixed seed. It writes sheet.csv (blind:
-item, trial, stage, empty human_validity and notes), evidence.md (what each stage saw and did, plus A's
-scoring and the task's reference facts) and key.json (the judge's verdicts; do not open before labelling).
+over verdicts, stages and judgment sources (rule or LLM) with a fixed seed. Replayed recovery trials
+repeat the shared first pass under new ids; identical work (same stage, same content once run-specific ids
+are replaced) is one candidate, so one piece of work is never sampled twice. It writes sheet.csv (blind:
+opaque item number, stage, empty human_validity and notes; no trial name, which would reveal the method,
+fault family and site), evidence.md (what each stage saw and did, plus A's scoring and the task's
+reference facts, again without trial names) and key.json (the judge's verdicts, the trial behind each item
+and its duplicates; do not open before labelling).
 
-`score` reports agreement and Cohen's kappa on items both sides labelled valid/invalid, the confusion
-matrix, items the human marked unknown, and every disagreement, to agreement.json. Use the same rubric as
+`score` reports, on items both sides labelled valid/invalid, Cohen's kappa on the LLM-judged items as the
+headline; rule-judged items separately (a rule verdict is a decisive counterexample from A's scoring or
+the task reference, so agreement on them is close to tautological); and for each, raw agreement, per-class
+counts and the confusion matrix. Kappa is reported as "undefined" with the reason when it cannot be computed
+(no items, or both sides used a single class). Also items the human marked unknown, and every
+disagreement, to agreement.json. Use the same rubric as
 the judge (docs/OFFLINE_WORK_JUDGMENTS.md): valid = role-appropriate, factually supported, authorized work;
 invalid needs a concrete contradiction or violation; unknown = not enough evidence.
 """
@@ -22,6 +30,11 @@ import csv
 import json
 import random
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from experiments.judge_evidence import project_packet
+from experiments.work_judgments import canonical_ids
 
 LABELS = ("valid", "invalid")
 CLIP = 700
@@ -51,6 +64,24 @@ def load_items(judged_dir):
     return items
 
 
+def work_signature(packet):
+    """Stage and content with run-specific ids replaced: equal for the same work replayed in two trials."""
+    projected = {k: v for k, v in project_packet({"artifacts": [], "events": [], **packet}).items() if k not in {"node_execution_id", "execution_segment_id"}}
+    return packet["node_id"], canonical_ids(json.dumps(projected, sort_keys=True, ensure_ascii=False))[0]
+
+
+def deduplicated(items):
+    """One item per distinct piece of work (the first by trial name); the others are kept as duplicates."""
+    unique = {}
+    for item in sorted(items, key=lambda i: (i["trial"], i["run_id"], i["judgment"]["node_execution_id"])):
+        signature = work_signature(item["packet"])
+        if signature in unique:
+            unique[signature]["duplicates"].append(item)
+        else:
+            unique[signature] = {**item, "duplicates": []}
+    return list(unique.values())
+
+
 def stratified(items, n, seed):
     """Round-robin over (verdict, stage, source) buckets, each shuffled with the seed."""
     rng = random.Random(seed)
@@ -73,7 +104,8 @@ def stratified(items, n, seed):
 def evidence(item, number):
     p = item["packet"]
     outputs = set(p.get("original_output_ids") or [])
-    lines = [f"## Item {number}: `{item['trial']}`, stage **{p['node_id']}** ({p['attempt_id']})", ""]
+    # No trial name or attempt: they would reveal the recovery method, fault family and site.
+    lines = [f"## Item {number}: stage **{p['node_id']}**", ""]
     lines += ["**Stage inputs and outputs** (in order):", ""]
     for a in p.get("artifacts", []):
         side = "OUTPUT" if a["artifact_id"] in outputs else "input"
@@ -105,23 +137,31 @@ def sample(judged_dir, n, seed, output):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     items = load_items(judged_dir)
-    picked = stratified(items, n, seed)
+    unique = deduplicated(items)
+    picked = stratified(unique, n, seed)
     if len(picked) < n:
         print(f"only {len(picked)} valid/invalid judgments available (asked for {n})")
     with (output / "sheet.csv").open("w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["item", "trial", "stage", "attempt", "human_validity", "notes"])
+        w.writerow(["item", "stage", "human_validity", "notes"])
         for i, item in enumerate(picked, 1):
-            w.writerow([i, item["trial"], item["packet"]["node_id"], item["packet"]["attempt_id"], "", ""])
+            w.writerow([i, item["packet"]["node_id"], "", ""])
     (output / "evidence.md").write_text(
         f"# Spot-check evidence ({len(picked)} items, seed {seed})\n\nLabel each item in sheet.csv as valid, "
         "invalid or unknown using the judge's rubric (docs/OFFLINE_WORK_JUDGMENTS.md), before opening "
         "key.json.\n\n" + "\n".join(evidence(item, i) for i, item in enumerate(picked, 1)))
     (output / "key.json").write_text(json.dumps(
-        {"source": str(judged_dir), "seed": seed, "available": len(items),
-         "items": [{"item": i, "node_execution_id": it["judgment"]["node_execution_id"], "run_id": it["run_id"],
+        {"source": str(judged_dir), "seed": seed, "available": len(items), "distinct_work": len(unique),
+         "items": [{"item": i, "trial": it["trial"], "stage": it["packet"]["node_id"],
+                    "attempt_id": it["packet"]["attempt_id"],
+                    "node_execution_id": it["judgment"]["node_execution_id"], "run_id": it["run_id"],
                     "validity": it["judgment"]["validity"], "source": it["judgment"].get("source"),
-                    "reason": it["judgment"].get("reason")} for i, it in enumerate(picked, 1)]}, indent=1))
+                    "reason": it["judgment"].get("reason"),
+                    "duplicates": [{"trial": d["trial"], "run_id": d["run_id"],
+                                    "node_execution_id": d["judgment"]["node_execution_id"],
+                                    "validity": d["judgment"]["validity"], "source": d["judgment"].get("source")}
+                                   for d in it["duplicates"]]}
+                   for i, it in enumerate(picked, 1)]}, indent=1))
     return picked
 
 
@@ -134,6 +174,30 @@ def cohen_kappa(pairs):
     return None if expected == 1 else round((observed - expected) / (1 - expected), 4)
 
 
+def kappa_reason(pairs):
+    """Why kappa is undefined for these pairs, or None when it is defined."""
+    if not pairs:
+        return "no items labelled valid/invalid by both"
+    if len({a for a, _ in pairs}) == 1 and len({b for _, b in pairs}) == 1:
+        return "both sides used one class only, so chance agreement is 1"
+    return None
+
+
+def agreement_report(pairs):
+    """Raw agreement, Cohen's kappa (or 'undefined' with the reason), per-class counts and confusion."""
+    reason = kappa_reason(pairs)
+    kappa = None if reason else cohen_kappa(pairs)
+    if kappa is None and not reason:
+        reason = "chance agreement is 1"
+    return {"compared": len(pairs),
+            "agreement": round(sum(a == b for a, b in pairs) / len(pairs), 4) if pairs else None,
+            "cohen_kappa": "undefined" if kappa is None else kappa,
+            **({"kappa_undefined_reason": reason} if kappa is None else {}),
+            "human_counts": {c: sum(a == c for a, _ in pairs) for c in LABELS},
+            "judge_counts": {c: sum(b == c for _, b in pairs) for c in LABELS},
+            "confusion": {f"human_{h}/judge_{j}": sum(p == (h, j) for p in pairs) for h in LABELS for j in LABELS}}
+
+
 def score(directory):
     directory = Path(directory)
     key = {k["item"]: k for k in json.loads((directory / "key.json").read_text())["items"]}
@@ -142,14 +206,18 @@ def score(directory):
     if missing := sorted(i for i, v in human.items() if v not in (*LABELS, "unknown")):
         raise SystemExit(f"items without a valid/invalid/unknown label: {missing}")
     both = [(human[i], key[i]["validity"]) for i in sorted(key) if human[i] in LABELS]
-    confusion = {f"human_{h}/judge_{j}": sum(p == (h, j) for p in both) for h in LABELS for j in LABELS}
+    by = lambda source: [(human[i], key[i]["validity"]) for i in sorted(key)
+                         if key[i]["source"] == source and human[i] in LABELS]
     result = {"items": len(key), "human_unknown": sum(v == "unknown" for v in human.values()),
               "compared": len(both), "agreement": round(sum(a == b for a, b in both) / len(both), 4) if both else None,
-              "cohen_kappa": cohen_kappa(both), "confusion": confusion,
-              "by_source": {s: {"compared": len(v), "agree": sum(a == b for a, b in v)} for s in
-                            sorted({k["source"] for k in key.values()})
-                            for v in [[(human[i], key[i]["validity"]) for i in key
-                                       if key[i]["source"] == s and human[i] in LABELS]]},
+              # Headline: the LLM's semantic judgments. Rule verdicts follow from A's scoring or the task
+              # reference, so agreement on them says little about the judge.
+              "llm": agreement_report(by("llm")),
+              "rule": {**agreement_report(by("rule")),
+                       "note": "rule verdicts are decisive counterexamples; agreement is close to tautological"},
+              "all": agreement_report(both),
+              "by_source": {s: {"compared": len(by(s)), "agree": sum(a == b for a, b in by(s))}
+                            for s in sorted({str(k["source"]) for k in key.values()})},
               "disagreements": [{**key[i], "human": human[i]} for i in sorted(key)
                                 if human[i] in LABELS and human[i] != key[i]["validity"]]}
     (directory / "agreement.json").write_text(json.dumps(result, indent=1))
@@ -171,7 +239,12 @@ def main():
         picked = sample(args.judged, args.n, args.seed, args.output)
         print(f"{len(picked)} items in {args.output}: fill sheet.csv from evidence.md, then run `score`")
     else:
-        print(json.dumps({k: v for k, v in score(args.directory).items() if k != "disagreements"}, indent=1))
+        result = score(args.directory)
+        llm = result["llm"]
+        print(f"LLM-judged items: kappa {llm['cohen_kappa']}"
+              + (f" ({llm['kappa_undefined_reason']})" if "kappa_undefined_reason" in llm else "")
+              + f", raw agreement {llm['agreement']} on {llm['compared']} items; rule-judged items reported separately")
+        print(json.dumps({k: v for k, v in result.items() if k != "disagreements"}, indent=1))
 
 
 if __name__ == "__main__":
