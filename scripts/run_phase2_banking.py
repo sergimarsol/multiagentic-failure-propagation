@@ -36,10 +36,17 @@ BOUNDARIES = (("after_initial_workflow", ""), ("after_faulty_handoff", "_early")
 SMOKE_SCENARIO = "t0_pe_accidental_amount"
 
 
+# One retry of a model request the provider reports as transient, for every method alike. Without
+# it a single timeout ends full restart (no checkpoint to retry from) while selective retries from a
+# checkpoint, so provider hiccups would favour selective. Requests only: no tool call is repeated.
+SESSION = {"request_retries": 1}
+
+
 def plan(model, runtime, repeats, synthetic, split="dev"):
     policy = normalize_recovery_policy({})
     configs = []
     for config in base.plan(model, runtime, repeats, synthetic, split):
+        config = {**config, "workflow": {**config["workflow"], "session": {**config["workflow"]["session"], **SESSION}}}
         if config["condition"] != "full_restart":
             configs.append(config)
             continue
