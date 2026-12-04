@@ -121,22 +121,25 @@ def test_mcnemar_uses_scored_final_strict_when_reported(tmp_path):
 # ---- judge spot-check ----------------------------------------------------------------------------------
 
 def judged_dir(tmp_path, verdicts):
-    """A judge_work-shaped directory: one run per verdict list of (stage, validity, source)."""
+    """A judge_work-shaped directory: one run per verdict list of (stage, validity, source[, tool text]).
+    Artifact ids are run-specific, as in real traces; the tool text defaults to one unique per item."""
     root = tmp_path / "judged"
     index = []
     for r, items in enumerate(verdicts):
         out = root / f"run_{r:04d}"
         out.mkdir(parents=True)
         judgments, packets = [], []
-        for k, (stage, validity, source) in enumerate(items):
+        for k, (stage, validity, source, *text) in enumerate(items):
             eid = f"execution_{r}_{k}"
+            a0, a1 = (f"artifact_{r:x}{k:x}{n}".ljust(41, "0") for n in "01")
             judgments.append({"node_execution_id": eid, "node_id": stage, "validity": validity, "source": source,
                               "reason": "test", "attempt_id": "attempt_0"})
             packets.append({"node_execution_id": eid, "node_id": stage, "attempt_id": "attempt_0",
-                            "original_output_ids": ["a1"],
-                            "artifacts": [{"artifact_id": "a0", "content": {"user_request": "pay the bill"}},
-                                          {"artifact_id": "a1", "content": {"tool": "read_file", "args": {},
-                                                                            "result_text": "Total 98.70"}}],
+                            "original_output_ids": [a1],
+                            "artifacts": [{"artifact_id": a0, "content": {"user_request": "pay the bill"}},
+                                          {"artifact_id": a1, "input_artifact_ids": [a0],
+                                           "content": {"tool": "read_file", "args": {},
+                                                       "result_text": text[0] if text else f"Total 98.70 ({r}.{k})"}}],
                             "a_scoring": [], "task_reference": {"task_id": "user_task_0", "critical_facts": [],
                                                                 "allowed_writes": []}})
         (out / "judgments.json").write_text(json.dumps({"judgments": judgments}))
@@ -155,9 +158,28 @@ def test_sample_is_blind_stratified_and_skips_unknown_and_setup(tmp_path):
     assert len(picked) == 4  # setup and unknown are not sampled
     sheet = (tmp_path / "spot" / "sheet.csv").read_text()
     assert "valid" not in sheet.replace("human_validity", "")  # blind: no verdicts on the sheet
-    assert "Total 98.70" in (tmp_path / "spot" / "evidence.md").read_text()
-    again = spot.stratified(spot.load_items(root), 10, 0)
+    evidence = (tmp_path / "spot" / "evidence.md").read_text()
+    assert "Total 98.70" in evidence
+    # blind to condition, fault family and site: no trial names or attempts outside the key
+    assert "trial-" not in sheet and "trial-" not in evidence and "attempt" not in sheet
+    key = json.loads((tmp_path / "spot" / "key.json").read_text())["items"]
+    assert {k["trial"] for k in key} == {"trial-0", "trial-1"}
+    again = spot.stratified(spot.deduplicated(spot.load_items(root)), 10, 0)
     assert [i["judgment"]["node_execution_id"] for i in again] == [i["judgment"]["node_execution_id"] for i in picked]
+
+
+def test_identical_replayed_work_is_sampled_once(tmp_path):
+    shared = "Balance 1810.00"  # the same first-pass research in three replayed trials, under other ids
+    root = judged_dir(tmp_path, [[("research", "valid", "llm", shared), ("plan", "valid", "llm")],
+                                 [("research", "valid", "llm", shared), ("plan", "invalid", "llm")],
+                                 [("research", "invalid", "llm", shared)]])
+    picked = spot.sample(root, 10, 0, tmp_path / "spot")
+    assert len(picked) == 3  # one research item and two different plans
+    key = json.loads((tmp_path / "spot" / "key.json").read_text())
+    assert (key["available"], key["distinct_work"]) == (5, 3)
+    research = next(k for k in key["items"] if k["stage"] == "research")
+    assert research["trial"] == "trial-0" and [d["trial"] for d in research["duplicates"]] == ["trial-1", "trial-2"]
+    assert research["duplicates"][1]["validity"] == "invalid"  # disagreeing duplicate verdicts stay visible
 
 
 def test_score_agreement_kappa_and_disagreements(tmp_path):
@@ -177,8 +199,22 @@ def test_score_agreement_kappa_and_disagreements(tmp_path):
     result = spot.score(tmp_path / "spot")
     assert (result["compared"], result["human_unknown"]) == (3, 1)
     assert result["agreement"] == pytest.approx(2 / 3, abs=1e-4) and len(result["disagreements"]) == 1
+    # LLM items are the headline; the rule item is reported apart from them
+    llm, rule = result["llm"], result["rule"]
+    assert llm["compared"] + rule["compared"] == 3 and "tautological" in rule["note"]
+    assert sum(llm["human_counts"].values()) == sum(llm["judge_counts"].values()) == llm["compared"]
     assert spot.cohen_kappa([("valid", "valid"), ("invalid", "invalid")]) == 1.0
     assert spot.cohen_kappa([("valid", "invalid"), ("invalid", "valid")]) == -1.0
+
+
+def test_kappa_undefined_is_explicit():
+    one_class = spot.agreement_report([("valid", "valid"), ("valid", "valid")])
+    assert one_class["cohen_kappa"] == "undefined" and "one class" in one_class["kappa_undefined_reason"]
+    assert one_class["agreement"] == 1.0 and one_class["human_counts"] == {"valid": 2, "invalid": 0}
+    empty = spot.agreement_report([])
+    assert empty["cohen_kappa"] == "undefined" and "no items" in empty["kappa_undefined_reason"]
+    mixed = spot.agreement_report([("valid", "valid"), ("invalid", "invalid"), ("valid", "invalid")])
+    assert isinstance(mixed["cohen_kappa"], float) and "kappa_undefined_reason" not in mixed
 
 
 def test_score_refuses_unlabelled_items(tmp_path):
