@@ -60,7 +60,7 @@ def test_groups_pool_families_but_never_notice_or_restore(tmp_path):
                   and r["site"] == "plan_to_execute" and r["notice"] == "late")
     assert (strict["selective_only_success"], strict["restart_only_success"]) == (0, 1)
     tex = (tmp_path / "paired_stats.tex").read_text()
-    assert "1 unmatched pair groups" in tex and tex.count("\\\\\n") == 3  # three pooled rows
+    assert "1 pair groups not matched" in tex and tex.count("\\\\\n") == 3  # three pooled rows
     assert "treat pairs as independent" in tex and "2 (2) & -2.5 -- &" in tex  # under 3 scenarios: no interval
     assert "1/2 & -3.0 (1/1 cheaper)" in tex
     fig = (tmp_path / "fig_savings.tex").read_text()
@@ -113,7 +113,7 @@ def test_mcnemar_uses_scored_final_strict_when_reported(tmp_path):
     assert ":1 (3) \\\\" in (tmp_path / "paired_stats.tex").read_text()
     # a pairs.csv column wins over trials.csv
     for r in rows:
-        r["selective_final_strict_scored"], r["restart_final_strict_scored"] = "True", "True"
+        r["selective_strict_scored"], r["restart_strict_scored"] = "True", "True"
     write_pairs(tmp_path, rows)
     assert strict(stats.build(tmp_path))["restart_only_success"] == 0
 

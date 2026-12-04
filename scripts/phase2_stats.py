@@ -8,7 +8,7 @@ repeat and shared first pass) and writes, next to it:
   of distinct (task, scenario) clusters, mean difference (selective minus full restart) with a seeded
   cluster bootstrap 95% interval (repeats of one scenario are resampled together), how many pairs
   selective was cheaper / equal / costlier, and an exact two-sided sign test (ties dropped);
-  for final strict success, the discordant pairs and an exact McNemar test (on `final_strict_scored`
+  for final strict success, the discordant pairs and an exact McNemar test (on `{selective,restart}_strict_scored` or trials.csv `final_strict_scored`
   when the report provides it, so an incomplete recovery counts as a failure; otherwise on
   `final_strict`, dropping unknowns). The sign test and McNemar treat pairs as independent. Rows with family "all"
   pool both fault families for one site, notice and restore mode (never across notice or restore
@@ -86,7 +86,7 @@ def _cluster(p):
 def _scored(p, side, trials):
     """Final strict success for McNemar: the report's `final_strict_scored` (incomplete recovery not caused
     by an infrastructure error counts as False) when present, else `final_strict`."""
-    column = f"{side}_final_strict_scored"
+    column = f"{side}_strict_scored"
     if column in p:
         return _bool(p[column])
     condition = "selective" if side == "selective" else "full_restart"
@@ -197,7 +197,7 @@ def latex_table(stats, unmatched):
               rf"strictly correct (McNemar; in brackets, the pairs it used: an incomplete recovery counts as a failure when "
               r"the report scores it, unknowns are dropped). The sign test and McNemar treat pairs as independent, "
               r"although repeats of one scenario are not. Both fault families pooled; per family in paired\_stats.csv. "
-              rf"{unmatched} unmatched pair groups (unpaired or with differing controls).}}\label{{tab:paired}}\end{{table*}}", ""]
+              rf"{unmatched} pair groups not matched (unpaired or excluded; status in pairs.csv).}}\label{{tab:paired}}\end{{table*}}", ""]
     return "\n".join(lines)
 
 
