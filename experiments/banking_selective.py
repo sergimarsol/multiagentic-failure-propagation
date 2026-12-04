@@ -117,7 +117,7 @@ def _path(label, workflow, attempt, evaluation):
             "permission_violations": evaluation.permission_violations}
 
 
-def _history(rec, task_id, paths, environments, final_attempt, result):
+def _history(rec, task_id, paths, environments, final_attempt, result, restore_mode="simulated"):
     """A's recovery scoring (eval.scoring.evaluate_recovery) over every audited call.
 
     Harm is judged on every call, including branches a restore dropped; writes the effective
@@ -142,7 +142,9 @@ def _history(rec, task_id, paths, environments, final_attempt, result):
                       [audit[c] for c in paths[1]["call_ids"] if c not in first]]
             rows = cross_attempt_repeats(task_id, groups)
             repeats = {"status": "evaluated", "scope": "initial_path_vs_recovery_executions",
-                       "prior_effects_restored": result.get("executed_strategy") == "selective",
+                       # a real-bank restore keeps money already sent, so prior effects are not all restored
+                       "prior_effects_restored": result.get("executed_strategy") == "selective"
+                                                 and restore_mode != "real_bank",
                        "actions": [{**row, "attempt_id": paths[row["attempt_index"]]["attempt_id"],
                                     "path": paths[row["attempt_index"]]["label"]} for row in rows]}
         except Exception as exc:
@@ -286,7 +288,7 @@ def run_banking_phase2(directory, *, task_id, condition, client, session_config=
     for target_attempt, target_env in zip(dict.fromkeys(p["attempt_id"] for p in paths), environments):
         rec.log("environment_finalized", target_attempt,
                 data={"final_state": detached(target_env.state_dict()), "audit": detached(target_env.audit_log())})
-    rec.save_evaluation(_history(rec, task_id, paths, environments, final_attempt, result))
+    rec.save_evaluation(_history(rec, task_id, paths, environments, final_attempt, result, restore_mode))
     rec.log("run_finished", final_attempt, duration_ms=(perf_counter() - started) * 1000,
             data={"recording_overhead_ms": rec.write_ms, "budget": rec.budget.report()})
     return summarize_run(directory)
