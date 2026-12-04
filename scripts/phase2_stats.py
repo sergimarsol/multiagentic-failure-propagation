@@ -4,10 +4,13 @@
 
 Reads pairs.csv from scripts/phase2_report.py (selective and full restart on the same task, fault,
 repeat and shared first pass) and writes, next to it:
-- paired_stats.csv: per group (fault family, site, notice, restore) and metric, the number of pairs,
-  mean difference (selective minus full restart) with a seeded bootstrap 95% interval, how many pairs
+- paired_stats.csv: per group (fault family, site, notice, restore) and metric, the number of pairs and
+  of distinct (task, scenario) clusters, mean difference (selective minus full restart) with a seeded
+  cluster bootstrap 95% interval (repeats of one scenario are resampled together), how many pairs
   selective was cheaper / equal / costlier, and an exact two-sided sign test (ties dropped);
-  for final strict success, the discordant pairs and an exact McNemar test. Rows with family "all"
+  for final strict success, the discordant pairs and an exact McNemar test (on `final_strict_scored`
+  when the report provides it, so an incomplete recovery counts as a failure; otherwise on
+  `final_strict`, dropping unknowns). The sign test and McNemar treat pairs as independent. Rows with family "all"
   pool both fault families for one site, notice and restore mode (never across notice or restore
   modes: those pairs share a first pass, so they are not independent).
 - paired_stats.tex: the model-call rows as a LaTeX table (booktabs).
@@ -27,9 +30,11 @@ from pathlib import Path
 METRICS = (("recovery_model_calls", "model calls"), ("recovery_tokens", "tokens"),
            ("recovery_latency_s", "recovery latency (s)"))
 GROUP = ("family", "site", "notice", "restore")
+TRIAL_KEY = ("task", "scenario", "repeat", "notice", "restore")
 SITES = {"research_to_plan": "R$\\to$P", "plan_to_execute": "P$\\to$E"}
 FIGURE_SITES = {"research_to_plan": "research fault", "plan_to_execute": "plan fault"}
 RESAMPLES = 10_000
+MIN_CLUSTERS = 3  # fewer (task, scenario) clusters than this: the interval is in the CSV but shown as "--"
 
 
 def _num(value):
@@ -52,16 +57,48 @@ def sign_test(wins, losses):
     return min(1.0, 2 * tail)
 
 
-def bootstrap_ci(values, seed=0, resamples=RESAMPLES):
-    """Percentile 95% interval of the mean; None for fewer than two values."""
-    if len(values) < 2:
+def cluster_bootstrap_ci(clusters, seed=0, resamples=RESAMPLES):
+    """Percentile 95% interval of the pooled mean, resampling whole clusters (lists of values) with
+    replacement; None for fewer than two clusters. Repeats of one scenario are not independent, so they
+    are drawn together."""
+    clusters = [c for c in clusters if c]
+    if len(clusters) < 2:
         return None, None
     rng = random.Random(seed)
-    means = sorted(sum(rng.choices(values, k=len(values))) / len(values) for _ in range(resamples))
+    sums = [(sum(c), len(c)) for c in clusters]
+    means = []
+    for _ in range(resamples):
+        drawn = rng.choices(sums, k=len(sums))
+        means.append(sum(t for t, _ in drawn) / sum(n for _, n in drawn))
+    means.sort()
     return means[int(0.025 * resamples)], means[int(0.975 * resamples) - 1]
 
 
-def group_stats(pairs, seed=0):
+def bootstrap_ci(values, seed=0, resamples=RESAMPLES):
+    """Percentile 95% interval of the mean treating every value as its own cluster."""
+    return cluster_bootstrap_ci([[v] for v in values], seed, resamples)
+
+
+def _cluster(p):
+    return (p.get("task"), p.get("scenario"))
+
+
+def _scored(p, side, trials):
+    """Final strict success for McNemar: the report's `final_strict_scored` (incomplete recovery not caused
+    by an infrastructure error counts as False) when present, else `final_strict`."""
+    column = f"{side}_final_strict_scored"
+    if column in p:
+        return _bool(p[column])
+    condition = "selective" if side == "selective" else "full_restart"
+    trial = trials.get((*(p.get(k) for k in TRIAL_KEY), condition))
+    if trial is not None and "final_strict_scored" in trial:
+        return _bool(trial["final_strict_scored"])
+    return _bool(p.get(f"{side}_strict"))
+
+
+def group_stats(pairs, seed=0, trials=None):
+    """trials: optional trials.csv rows, used for `final_strict_scored` when pairs.csv lacks it."""
+    trials = {(*(t.get(k) for k in TRIAL_KEY), t.get("condition")): t for t in trials or []}
     matched = [p for p in pairs if p.get("status") == "matched"]
     groups = {}
     for p in matched:
@@ -76,11 +113,16 @@ def group_stats(pairs, seed=0):
         # ended strictly correct, so a cheaper but wrong recovery does not count as a saving.
         both_ok = [p for p in ps if _bool(p.get("selective_strict")) is True and _bool(p.get("restart_strict")) is True]
         for column, label in METRICS:
-            diffs = [d for d in (_num(p.get(f"diff_{column}")) for p in ps) if d is not None]
+            clusters = {}
+            for p in ps:
+                d = _num(p.get(f"diff_{column}"))
+                if d is not None:
+                    clusters.setdefault(_cluster(p), []).append(d)
+            diffs = [d for c in clusters.values() for d in c]
             ok_diffs = [d for d in (_num(p.get(f"diff_{column}")) for p in both_ok) if d is not None]
             wins, ties, losses = sum(d < 0 for d in diffs), sum(d == 0 for d in diffs), sum(d > 0 for d in diffs)
-            low, high = bootstrap_ci(diffs, seed)
-            out.append({**base, "metric": column, "n": len(diffs),
+            low, high = cluster_bootstrap_ci(list(clusters.values()), seed)
+            out.append({**base, "metric": column, "n": len(diffs), "n_scenarios": len(clusters),
                         "mean_diff": round(sum(diffs) / len(diffs), 4) if diffs else None,
                         "ci_low": None if low is None else round(low, 4),
                         "ci_high": None if high is None else round(high, 4),
@@ -89,10 +131,12 @@ def group_stats(pairs, seed=0):
                         "both_correct_n": len(ok_diffs),
                         "both_correct_mean_diff": round(sum(ok_diffs) / len(ok_diffs), 4) if ok_diffs else None,
                         "both_correct_cheaper": sum(d < 0 for d in ok_diffs)})
-        both = [(_bool(p.get("selective_strict")), _bool(p.get("restart_strict"))) for p in ps]
-        both = [(a, b) for a, b in both if isinstance(a, bool) and isinstance(b, bool)]
+        scored = [(_scored(p, "selective", trials), _scored(p, "restart", trials), _cluster(p)) for p in ps]
+        scored = [(a, b, c) for a, b, c in scored if isinstance(a, bool) and isinstance(b, bool)]
+        both = [(a, b) for a, b, _ in scored]
         only_sel, only_restart = sum(a and not b for a, b in both), sum(b and not a for a, b in both)
-        out.append({**base, "metric": "final_strict", "n": len(both),
+        out.append({**base, "metric": "final_strict", "n": len(both), "n_scenarios": len({c for *_, c in scored}),
+                    "mcnemar_pairs": len(both), "mcnemar_dropped": len(ps) - len(both),
                     "selective_only_success": only_sel, "restart_only_success": only_restart,
                     "both_success": sum(a and b for a, b in both),
                     "mcnemar_p": sign_test(only_sel, only_restart)})
@@ -105,6 +149,12 @@ def _f(value, digits=1):
 
 def _p(value):
     return "--" if value is None else ("$<$0.001" if value < 0.001 else f"{value:.3f}")
+
+
+def _ci(row):
+    if row.get("n_scenarios", 0) < MIN_CLUSTERS:
+        return "--"
+    return f"[{_f(row['ci_low'])}, {_f(row['ci_high'])}]"
 
 
 def _where(row):
@@ -123,24 +173,31 @@ def latex_table(stats, unmatched):
     lines = ["% Generated by scripts/phase2_stats.py; do not edit by hand.",
              r"\begin{table*}[t]\centering\footnotesize\setlength{\tabcolsep}{4pt}",
              r"\begin{tabular}{lllrrcrrrr}\toprule",
-             r"Faults & Site & Notice & Pairs & $\Delta$ calls [95\% CI] & $<$/=/$>$ & Sign $p$ & Both correct & "
+             r"Faults & Site & Notice & Pairs (scen.) & $\Delta$ calls [95\% CI] & $<$/=/$>$ & Sign $p$ & Both correct & "
              r"$\Delta$ calls, both correct & Strict disc. \\\midrule"]
     for r in rows:
         s = strict.get(tuple(r[k] for k in GROUP), {})
         site, notice = _where(r)
-        lines.append(" & ".join([r["family"], site, notice, str(r["n"]),
-                                 f"{_f(r['mean_diff'])} [{_f(r['ci_low'])}, {_f(r['ci_high'])}]",
+        lines.append(" & ".join([r["family"], site, notice, f"{r['n']} ({r['n_scenarios']})",
+                                 f"{_f(r['mean_diff'])} {_ci(r)}",
                                  f"{r['selective_cheaper']}/{r['equal']}/{r['selective_costlier']}",
                                  _p(r["sign_test_p"]), f"{r['both_correct_n']}/{r['n']}",
                                  f"{_f(r['both_correct_mean_diff'])} ({r['both_correct_cheaper']}/{r['both_correct_n']} cheaper)"
                                  if r["both_correct_n"] else "--",
-                                 f"{s.get('selective_only_success', 0)}:{s.get('restart_only_success', 0)}"]) + r" \\")
+                                 f"{s.get('selective_only_success', 0)}:{s.get('restart_only_success', 0)}"
+                                 f" ({s.get('mcnemar_pairs', 0)})"]) + r" \\")
+    few = sum(r.get("n_scenarios", 0) < MIN_CLUSTERS for r in rows)
     lines += [r"\bottomrule\end{tabular}",
               r"\caption{Selective minus full restart in added model calls on matched pairs (same fault, repeat and "
-              r"first pass): mean with bootstrap 95\% interval; pairs where selective was cheaper/equal/costlier; exact "
+              r"first pass; in brackets after the pair count, distinct task scenarios): mean with a cluster bootstrap 95\% "
+              r"interval that resamples scenarios, so repeats of one scenario are not treated as independent"
+              + (rf" (shown as -- for {few} rows with fewer than {MIN_CLUSTERS} scenarios; values in paired\_stats.csv)" if few else "")
+              + r"; pairs where selective was cheaper/equal/costlier; exact "
               r"two-sided sign test (ties dropped). Both correct: pairs where both methods ended strictly correct, and the mean difference and number of cheaper pairs among them. Strict disc.: pairs where only selective : only full restart ended "
-              rf"strictly correct (McNemar). Both fault families pooled; per family in paired\_stats.csv. "
-              rf"{unmatched} trials unmatched.}}\label{{tab:paired}}\end{{table*}}", ""]
+              rf"strictly correct (McNemar; in brackets, the pairs it used: an incomplete recovery counts as a failure when "
+              r"the report scores it, unknowns are dropped). The sign test and McNemar treat pairs as independent, "
+              r"although repeats of one scenario are not. Both fault families pooled; per family in paired\_stats.csv. "
+              rf"{unmatched} unmatched pair groups (unpaired or with differing controls).}}\label{{tab:paired}}\end{{table*}}", ""]
     return "\n".join(lines)
 
 
@@ -150,9 +207,11 @@ def latex_figure(stats):
     for i, r in enumerate(rows, 1):
         notice = _where(r)[1]
         # plain words: math in pgfplots tick labels does not compile
-        labels.append(f"{FIGURE_SITES.get(r['site'], r['site'])}, {notice}\\\\{r['both_correct_n']}/{r['n']} both correct")
-        low = r["mean_diff"] - r["ci_low"] if r["ci_low"] is not None else 0
-        high = r["ci_high"] - r["mean_diff"] if r["ci_high"] is not None else 0
+        labels.append(f"{FIGURE_SITES.get(r['site'], r['site'])}, {notice}\\\\{r['both_correct_n']}/{r['n']} both correct, "
+                      f"{r['n_scenarios']} scen.")
+        shown = r["ci_low"] is not None and r.get("n_scenarios", 0) >= MIN_CLUSTERS
+        low = r["mean_diff"] - r["ci_low"] if shown else 0
+        high = r["ci_high"] - r["mean_diff"] if shown else 0
         coords.append(f"({r['mean_diff']:.3f},{i}) += ({high:.3f},0) -= ({low:.3f},0)")
     return "\n".join([
         "% Generated by scripts/phase2_stats.py; needs \\usepackage{pgfplots}.",
@@ -167,7 +226,9 @@ def latex_figure(stats):
         + " ".join(coords) + "};",
         r"\end{axis}\end{tikzpicture}",
         r"\caption{Mean recovery model calls of selective minus full restart per fault site and notice, with "
-        r"bootstrap 95\% intervals; in brackets, the pairs where both methods ended strictly correct. Left of zero: selective is cheaper.}\label{fig:savings}",
+        r"cluster bootstrap 95\% intervals over task scenarios (no bar with fewer than " + str(MIN_CLUSTERS) + r" scenarios); "
+        r"under each label, the pairs where both methods ended strictly correct and the number of scenarios. "
+        r"Left of zero: selective is cheaper.}\label{fig:savings}",
         r"\end{figure}", ""])
 
 
@@ -182,7 +243,9 @@ def write_csv(path, rows):
 def build(report_dir, seed=0):
     report_dir = Path(report_dir)
     pairs = list(csv.DictReader((report_dir / "pairs.csv").open()))
-    stats, unmatched = group_stats(pairs, seed)
+    trials_csv = report_dir / "trials.csv"
+    trials = list(csv.DictReader(trials_csv.open())) if trials_csv.exists() else None
+    stats, unmatched = group_stats(pairs, seed, trials)
     write_csv(report_dir / "paired_stats.csv", stats)
     (report_dir / "paired_stats.tex").write_text(latex_table(stats, unmatched))
     (report_dir / "fig_savings.tex").write_text(latex_figure(stats))
@@ -196,7 +259,7 @@ def main():
     args = p.parse_args()
     stats = build(args.report, args.seed)
     calls = [r for r in stats if r["metric"] == "recovery_model_calls"]
-    print(json.dumps([{k: r[k] for k in (*GROUP, "n", "mean_diff", "ci_low", "ci_high", "sign_test_p")}
+    print(json.dumps([{k: r[k] for k in (*GROUP, "n", "n_scenarios", "mean_diff", "ci_low", "ci_high", "sign_test_p")}
                       for r in calls], indent=1))
 
 

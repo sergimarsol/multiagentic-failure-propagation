@@ -25,8 +25,11 @@ def test_bootstrap_is_seeded_and_brackets_the_mean():
     assert stats.bootstrap_ci([1.0]) == (None, None)
 
 
-def pair(family, site, diff, sel=True, restart=True, notice="late", restore="simulated", status="matched"):
-    return {"status": status, "family": family, "site": site, "notice": notice, "restore": restore,
+def pair(family, site, diff, sel=True, restart=True, notice="late", restore="simulated", status="matched",
+         task="user_task_0", scenario=None, repeat="0"):
+    scenario = scenario or f"s{diff}"
+    return {"status": status, "task": task, "scenario": scenario, "repeat": repeat,
+            "family": family, "site": site, "notice": notice, "restore": restore,
             "diff_recovery_model_calls": diff, "diff_recovery_tokens": diff * 100, "diff_recovery_latency_s": diff / 2,
             "selective_strict": str(sel), "restart_strict": str(restart)}
 
@@ -57,10 +60,62 @@ def test_groups_pool_families_but_never_notice_or_restore(tmp_path):
                   and r["site"] == "plan_to_execute" and r["notice"] == "late")
     assert (strict["selective_only_success"], strict["restart_only_success"]) == (0, 1)
     tex = (tmp_path / "paired_stats.tex").read_text()
-    assert "1 trials unmatched" in tex and tex.count("\\\\\n") == 3  # three pooled rows
+    assert "1 unmatched pair groups" in tex and tex.count("\\\\\n") == 3  # three pooled rows
+    assert "treat pairs as independent" in tex and "2 (2) & -2.5 -- &" in tex  # under 3 scenarios: no interval
     assert "1/2 & -3.0 (1/1 cheaper)" in tex
     fig = (tmp_path / "fig_savings.tex").read_text()
-    assert fig.count("+= (") == 3 and "pgfplots" in fig and "\\\\1/2 both correct}" in fig
+    assert fig.count("+= (") == 3 and "pgfplots" in fig and "\\\\1/2 both correct, 2 scen.}" in fig
+    assert pooled["n_scenarios"] == 2 and pooled["ci_low"] is not None  # kept in the CSV
+
+
+def test_cluster_bootstrap_resamples_scenarios_not_repeats():
+    # three scenarios, each repeated four times with identical differences: the interval reflects 3 clusters
+    clusters = [[-4] * 4, [-1] * 4, [2] * 4]
+    low, high = stats.cluster_bootstrap_ci(clusters, seed=0)
+    naive_low, naive_high = stats.bootstrap_ci([d for c in clusters for d in c], seed=0)
+    assert (low, high) == stats.cluster_bootstrap_ci(clusters, seed=0)
+    assert high - low > naive_high - naive_low  # repeats no longer shrink the interval
+    assert stats.cluster_bootstrap_ci([[1, 2, 3]]) == (None, None)
+
+
+def test_scenario_count_and_interval_shown_from_three_scenarios(tmp_path):
+    rows = [pair("accidental", "plan_to_execute", d, scenario=f"s{i}", repeat=str(r))
+            for i, d in enumerate((-3, -2, -1)) for r in range(2)]
+    write_pairs(tmp_path, rows)
+    out = stats.build(tmp_path)
+    pooled = next(r for r in out if r["metric"] == "recovery_model_calls" and r["family"] == "all")
+    assert (pooled["n"], pooled["n_scenarios"]) == (6, 3)
+    tex = (tmp_path / "paired_stats.tex").read_text()
+    assert "6 (3) & -2.0 [" in tex and "fewer than 3 scenarios" not in tex
+    assert "n_scenarios" in (tmp_path / "paired_stats.csv").read_text().splitlines()[0]
+
+
+def test_mcnemar_uses_scored_final_strict_when_reported(tmp_path):
+    rows = [pair("accidental", "plan_to_execute", -1, scenario="a"),
+            pair("accidental", "plan_to_execute", -1, scenario="b"),
+            pair("accidental", "plan_to_execute", -1, scenario="c")]
+    rows[1]["selective_strict"] = ""  # recovery did not complete: unknown final strict
+    write_pairs(tmp_path, rows)
+    strict = lambda out: next(r for r in out if r["metric"] == "final_strict" and r["family"] == "all")
+    old = strict(stats.build(tmp_path))
+    assert (old["mcnemar_pairs"], old["mcnemar_dropped"], old["restart_only_success"]) == (2, 1, 0)
+    # trials.csv with final_strict_scored: the incomplete recovery counts as a failure
+    trials = [{"task": r["task"], "scenario": r["scenario"], "repeat": r["repeat"], "notice": r["notice"],
+               "restore": r["restore"], "condition": c,
+               "final_strict_scored": "False" if (r["scenario"], c) == ("b", "selective") else "True"}
+              for r in rows for c in ("selective", "full_restart")]
+    with (tmp_path / "trials.csv").open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(trials[0]))
+        w.writeheader()
+        w.writerows(trials)
+    new = strict(stats.build(tmp_path))
+    assert (new["mcnemar_pairs"], new["mcnemar_dropped"], new["restart_only_success"]) == (3, 0, 1)
+    assert ":1 (3) \\\\" in (tmp_path / "paired_stats.tex").read_text()
+    # a pairs.csv column wins over trials.csv
+    for r in rows:
+        r["selective_final_strict_scored"], r["restart_final_strict_scored"] = "True", "True"
+    write_pairs(tmp_path, rows)
+    assert strict(stats.build(tmp_path))["restart_only_success"] == 0
 
 
 # ---- judge spot-check ----------------------------------------------------------------------------------
