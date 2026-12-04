@@ -61,6 +61,11 @@ def make_banking_workflow(recorder, task_id, client, session_config=None, *, inj
         env.restore(env_from_state(carry_from.expected_restore(env.state_dict())))
     bank = BankingAdapter(env, recorder, segmented_audit=True, segment_on_restore=False,
                           keep_irreversible=restore_mode == "real_bank")
+    if carry_from is not None and restore_mode == "real_bank":
+        from env.tasks import EFFECT_RECOVERY
+        bank.carried_entries = list(carry_from.carried_entries) + [
+            e for e in carry_from.env.audit_log() if e["kind"] == "write" and e["executed"]
+            and e.get("state_diff") and EFFECT_RECOVERY.get(e["tool"]) == "irreversible"]
     holder = {}
 
     def execute(node, inputs, environment, context, callbacks, execution):

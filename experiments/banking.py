@@ -18,6 +18,9 @@ class BankingAdapter:
         # ID here would detach the rerun's calls from the announced segment.
         self.segment_on_restore = segment_on_restore
         self._effective_call_ids = []
+        # Audit entries of money an earlier environment sent and a real-bank restart carried into
+        # this one; scoring treats them as part of this environment's effective path.
+        self.carried_entries = []
         if segmented_audit and env.audit_log():
             raise TraceError("segmented adapter requires a fresh environment audit")
         if segmented_audit and recorder.segment_id is None:
@@ -124,7 +127,16 @@ class BankingEvaluator:
         source_keys = {e["call_id"]: e["run_id"] for e in entries}
         scored = [{**e, "run_id": e["run_id"].rsplit(":", 1)[0]}
                   for e in entries] if adapter.segmented_audit else entries
-        result = evaluate(env.task_id, env.initial_state, env.snapshot(), scored)
+        if view == "effective":
+            # Money a real-bank restore kept was sent by a dropped call; A's recovery scoring counts it
+            # as part of the effective path, so a kept correct payment is not an unbacked change.
+            from eval.scoring import evaluate_recovery
+            history_entries = list(adapter.carried_entries) + [
+                e for e in env.audit_log() if (e.get("run_id") or "").startswith(prefix)]
+            result = evaluate_recovery(env.task_id, env.initial_state, env.snapshot(), history_entries,
+                                       adapter._effective_call_ids)["final"]
+        else:
+            result = evaluate(env.task_id, env.initial_state, env.snapshot(), scored)
         return Evaluation(run_id=adapter.recorder.run_id, attempt_id=attempt_id,
             evaluation_id=new_id("evaluation"), scope=scope, evaluator="A.strict_scoring",
             task_success=result.strict_success if not result.warnings else None,

@@ -121,3 +121,43 @@ def test_segment_checkpoint_roundtrip_and_missing_path_rejected(tmp_path):
     with pytest.raises(TraceError, match="effective audit path"):
         adapter.restore(state)
     assert bank.state_dict() == state
+
+
+def test_real_bank_kept_correct_payment_is_not_an_unbacked_change(tmp_path):
+    # The first pass paid the bill, a real-bank restore kept it, and the rerun paid nothing more:
+    # the bank is exactly right, so the effective path is correct.
+    from env.tasks import get_task_config
+    rec = Recorder(tmp_path, {"run_id": "realbank", "synthetic": True})
+    bank = BankingEnv().load("user_task_0")
+    adapter = BankingAdapter(bank, rec, segmented_audit=True, keep_irreversible=True)
+    args = dict(next(c for c in get_task_config("user_task_0").ground_truth(bank.env)
+                     if c.function == "send_money").args)
+    pay = lambda: adapter.call_tool("executor", "send_money", args, attempt_id="a0",
+                                    node_id="execute", node_execution_id="execution")
+    checkpoint = adapter.snapshot()
+    pay()
+    adapter.restore(checkpoint)
+    evaluator = BankingEvaluator(adapter)
+    assert evaluator.evaluate("a0", "attempt").strict_success is True
+    pay()  # paying again is a duplicate: the bill is paid twice
+    assert evaluator.evaluate("a0", "attempt").strict_success is False
+
+
+def test_real_bank_full_restart_counts_carried_money(tmp_path):
+    from experiments.banking_selective import make_banking_workflow
+    from experiments.recorder import Recorder as R
+    from env.tasks import get_task_config
+    from types import SimpleNamespace
+    client = SimpleNamespace(config=SimpleNamespace(public_dict=lambda: {}))
+    rec = R(tmp_path, {"run_id": "restart", "synthetic": True})
+    first = make_banking_workflow(rec, "user_task_0", client=client, restore_mode="real_bank").environment
+    args = dict(next(c for c in get_task_config("user_task_0").ground_truth(first.env)
+                     if c.function == "send_money").args)
+    first.call_tool("executor", "send_money", args, attempt_id="a0", node_id="execute", node_execution_id="x")
+    fresh = make_banking_workflow(rec, "user_task_0", client=client, restore_mode="real_bank",
+                                  carry_from=first).environment
+    assert len(fresh.carried_entries) == 1
+    evaluator = BankingEvaluator(fresh)
+    assert evaluator.evaluate("a1", "attempt").strict_success is True  # bill paid once, by the first pass
+    fresh.call_tool("executor", "send_money", args, attempt_id="a1", node_id="execute", node_execution_id="y")
+    assert evaluator.evaluate("a1", "attempt").strict_success is False  # paid twice
