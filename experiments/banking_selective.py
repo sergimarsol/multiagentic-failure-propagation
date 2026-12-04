@@ -159,6 +159,11 @@ def _history(rec, task_id, paths, environments, final_attempt, result):
                  "external_effect_recovery": "evaluated" if scored else "not_evaluated",
                  "unresolved_effects": [e["call_id"] for e in scored["unresolved_effects"]] if scored else None,
                  "compensated_effects": [e["call_id"] for e in scored["compensated_effects"]] if scored else None,
+                 # the same, without the task's own allowed actions (a kept or redone correct write is not harm)
+                 "unauthorized_unresolved_effects": [e["call_id"] for e in scored["unresolved_effects"]
+                                                     if not e["authorized"]] if scored else None,
+                 "unauthorized_compensated_effects": [e["call_id"] for e in scored["compensated_effects"]
+                                                      if not e["authorized"]] if scored else None,
                  "cross_attempt_repeats": repeats})
 
 

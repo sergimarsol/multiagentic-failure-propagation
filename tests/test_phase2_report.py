@@ -109,7 +109,7 @@ def test_report_pairs_selective_with_restart_and_keeps_unknowns_empty(sweep, tmp
     assert selective["retained_unknown_calls"] == "3" and selective["retained_valid_calls"] == "0"
     assert selective["judge_model_calls"] == ""
     text = (tmp_path / "report" / "REPORT.md").read_text()
-    assert "No offline judgments supplied" in text and "2 matched pairs; 1 unpaired" in text
+    assert "No offline judgments supplied" in text and "2 matched pairs (" in text and "unpaired: 1" in text
     group = next(c for c in conditions if c["condition"] == "selective" and c["site"] == "plan_to_execute")
     assert group["trials"] == 2 and group["recovery_model_calls_sd"] == 0 and group["strict_k"] == 2
 
@@ -154,7 +154,7 @@ def test_a_stopped_workflow_is_reported_apart_from_errors(sweep, tmp_path, monke
     assert next(c for c in conditions if c["condition"] == "clean")["stopped"] == 1
     assert sum(c["errors"] for c in conditions) == 0
     text = (tmp_path / "report" / "REPORT.md").read_text()
-    assert "0 with errors or incomplete traces, 1 more whose workflow stopped" in text
+    assert "0 with errors" in text and "and 1 whose workflow stopped" in text
 
 
 def test_latex_tables_for_the_final_report(sweep, tmp_path):
@@ -187,11 +187,10 @@ def test_history_score_compensated_effects_and_propagation(sweep, tmp_path):
     assert selective["unresolved_effects"] == 1 and selective["compensated_effects"] == 0
     assert by["r0-user_task_0-clean-clean"]["history_strict"] is None  # nothing restored: not reported
     fault = by[f"r0-user_task_0-{LATE['user_task_0']}-fault"]
-    assert fault["propagation"] == "executed_incorrect_action" and selective["propagation"] is None
+    assert fault["propagation"]["label"] == "executed_incorrect_action" and selective["propagation"] is None
     group = next(c for c in conditions if c["condition"] == "fault")
     assert group["propagation_n"] == 1 and group["propagation_uncertain"] == 0
-    assert [group[f"reached_{s}"] for s in ("exposed_not_adopted", "propagated_to_plan",
-            "attempted_incorrect_action", "executed_incorrect_action")] == [1, 1, 1, 1]
+    assert [group[f"reached_{s}"] for s in ("exposed", "adopted", "attempted", "executed")] == [1, 1, 1, 1]
     group = next(c for c in conditions if c["condition"] == "selective" and c["site"] == "plan_to_execute")
     assert (group["history_strict_k"], group["history_strict_n"]) == (0, 2)
     rows = [dict(r, compensated_effects=2) if r is selective else r for r in rows]
@@ -199,3 +198,40 @@ def test_history_score_compensated_effects_and_propagation(sweep, tmp_path):
     assert group["runs_with_compensated_effects"] == 1
     text = (tmp_path / "report" / "REPORT.md").read_text()
     assert "History strict" in text and "## Propagation of the injected fault" in text
+
+
+def test_provider_errors_incomplete_recovery_and_divergent_first_passes(sweep, tmp_path, monkeypatch):
+    """A model API error is not a task failure; an unfinished recovery is; pairs need the same first pass."""
+    from scripts import phase2_report
+    from scripts.phase2_report import condition_rows, pair_rows
+    rows, _, _ = build(sweep, tmp_path / "report")
+    late = LATE["user_task_0"]
+    by = {r["trial"]: r for r in rows}
+    fault = by[f"r0-user_task_0-{late}-fault"]
+    assert fault["provider_error"] is False and fault["empty_first_plan"] is False
+
+    # a provider error that ended the trial: an error, left out of the rates
+    broken = dict(fault, provider_error=True, error="provider error: ModelRequestError timeout")
+    group = next(c for c in condition_rows([broken]) if c["condition"] == "fault")
+    assert (group["errors"], group["strict_n"], group["provider_errors"]) == (1, 0, 1)
+
+    # an incomplete recovery without a provider error counts as a failure, not as unknown
+    selective = by[f"r0-user_task_0-{late}-selective"]
+    assert selective["final_strict_scored"] is True and selective["worse"] is False
+    assert phase2_report._provider("RetryableNodeError: execute: timeout")
+    assert not phase2_report._provider("BudgetExceeded: model calls")
+
+    # pairs: a different first pass or a model API error during recovery excludes the pair
+    restart = by[f"r0-user_task_0-{late}-full_restart"]
+    same = '["group_r0.jsonl", 6, false]'
+    rows = [dict(r, first_pass=same) if r in (restart, selective) else r for r in rows]
+    by = {r["trial"]: r for r in rows}
+    selective, restart = by[f"r0-user_task_0-{late}-selective"], by[f"r0-user_task_0-{late}-full_restart"]
+    pairs = {p["repeat"]: p for p in pair_rows(rows) if p["scenario"] == late and p["notice"] == "late"}
+    assert pairs[0]["status"] == "matched"
+    diverged = [dict(r, first_pass='["group_r0.jsonl", 6, true]') if r is selective else r for r in rows]
+    assert {p["repeat"]: p for p in pair_rows(diverged) if p["scenario"] == late and p["notice"] == "late"}[0][
+        "status"] == "first_pass_differs"
+    hiccup = [dict(r, recovery_provider_error=True) if r is restart else r for r in rows]
+    assert {p["repeat"]: p for p in pair_rows(hiccup) if p["scenario"] == late and p["notice"] == "late"}[0][
+        "status"] == "provider_error"
