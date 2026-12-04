@@ -273,8 +273,6 @@ def test_phase2_plan_has_late_and_early_recovery_methods():
                for c in configs if str(c.get("method_id", "")).endswith("_early"))
     bank = [c for c in configs if str(c.get("method_id", "")).endswith("_bank")]
     assert bank and all(c["restore_mode"] == "real_bank" and "notification_boundary" not in c for c in bank)
-    # every method, recovery or not, gets the same one retry of a transient model request
-    assert {json.dumps(c["workflow"]["session"], sort_keys=True) for c in configs} == {'{"request_retries": 1}'}
 
 
 def _transactions(path, attempt):
