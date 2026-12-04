@@ -11,7 +11,8 @@ def test_finish_copies_tables_with_split_and_keeps_spot_check_labels(tmp_path, m
 
     def report(s, out, judgments=None):
         out.mkdir(exist_ok=True)
-        (out / "tables.tex").write_text("TABLES\n")
+        for name in ("tables.tex", "tables_extra.tex", "propagation.tex"):
+            (out / name).write_text(name.split(".")[0].upper() + "\n")
     monkeypatch.setattr(phase2_finish.phase2_report, "build", report)
     monkeypatch.setattr(phase2_finish.phase2_stats, "build", lambda out, seed=0: [
         (out / name).write_text(name.upper()) for name in ("paired_stats.tex", "fig_savings.tex")])
@@ -21,7 +22,8 @@ def test_finish_copies_tables_with_split_and_keeps_spot_check_labels(tmp_path, m
 
     done = phase2_finish.finish(sweep, tmp_path / "work", tex)
     assert sorted(p.name for p in tex.iterdir()) == ["phase2_fig_savings.tex", "phase2_paired_stats.tex",
-                                                       "phase2_tables.tex"]
+                                                       "phase2_propagation.tex", "phase2_tables.tex",
+                                                       "phase2_tables_extra.tex"]
     assert (tex / "phase2_tables.tex").read_text() == \
         "% EVAL split, commit abcdef1234, from p2-eval by scripts/phase2_finish.py.\nTABLES\n"
     assert "2 items" in done["spot_check"] and len(sampled) == 1

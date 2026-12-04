@@ -97,7 +97,7 @@ uv run python scripts/package_phase2_results.py runs/p2-eval --judgments runs/p2
 
 Like Phase 1, a sweep refuses uncommitted changes, records the commit and settings, and resumes when rerun with the
 same command. `report/` has `trials.csv`, `conditions.csv`, `pairs.csv` (selective against full restart on the same
-shared first pass), `REPORT.md` and `tables.tex` for the final report; definitions are in the header of
+shared first pass), `REPORT.md` and the LaTeX tables for the final report; definitions are in the header of
 `scripts/phase2_report.py`.
 
 ## B: agent workflow

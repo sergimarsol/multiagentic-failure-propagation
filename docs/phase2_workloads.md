@@ -64,6 +64,6 @@ uv run python scripts/judge_work.py runs/p2-eval --output runs/p2-eval-work ... 
 uv run python scripts/phase2_finish.py runs/p2-eval --judgments runs/p2-eval-work --overleaf ../overleaf-report
 ```
 
-`phase2_finish.py` writes the report tables, paired statistics and savings figure, draws the blind
+`phase2_finish.py` writes the report tables (outcome with final and history scores, matched pairs, propagation, work, overhead), paired statistics and savings figure, draws the blind
 spot-check sample (`runs/p2-eval/report/spot-check`, kept if it already exists) and copies the LaTeX files
 into the report folder.

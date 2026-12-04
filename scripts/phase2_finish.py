@@ -3,13 +3,14 @@
   uv run python scripts/phase2_finish.py runs/p2-eval --judgments runs/p2-eval-work --overleaf ../overleaf-report
 
 Runs, in order:
-1. scripts/phase2_report.py  -> <sweep>/report (trials, conditions, pairs, REPORT.md, tables.tex)
+1. scripts/phase2_report.py  -> <sweep>/report (trials, conditions, pairs, REPORT.md, tables.tex,
+   tables_extra.tex, propagation.tex)
 2. scripts/phase2_stats.py   -> <sweep>/report (paired_stats.csv/.tex, fig_savings.tex)
 3. scripts/spot_check_judgments.py sample -> <sweep>/report/spot-check (only with --judgments; never
    overwrites an existing sample, so labels already filled in are kept)
-4. with --overleaf DIR: copies tables.tex, paired_stats.tex and fig_savings.tex to DIR as
-   phase2_tables.tex, phase2_paired_stats.tex and phase2_fig_savings.tex, each headed with the sweep's
-   split and commit. Nothing is committed or pushed.
+4. with --overleaf DIR: copies the LaTeX files to DIR with a phase2_ prefix (phase2_tables.tex,
+   phase2_tables_extra.tex, phase2_propagation.tex, phase2_paired_stats.tex, phase2_fig_savings.tex), each
+   headed with the sweep's split and commit. Nothing is committed or pushed.
 
 The judge itself is not run here: it needs a judge model, an API key and a call budget, so run
 scripts/judge_work.py first (docs/OFFLINE_WORK_JUDGMENTS.md) and pass its output as --judgments.
@@ -25,7 +26,8 @@ if str(ROOT) not in sys.path:
 
 from scripts import phase2_report, phase2_stats, spot_check_judgments
 
-REPORT_FILES = {"tables.tex": "phase2_tables.tex", "paired_stats.tex": "phase2_paired_stats.tex",
+REPORT_FILES = {"tables.tex": "phase2_tables.tex", "tables_extra.tex": "phase2_tables_extra.tex",
+                "propagation.tex": "phase2_propagation.tex", "paired_stats.tex": "phase2_paired_stats.tex",
                 "fig_savings.tex": "phase2_fig_savings.tex"}
 
 

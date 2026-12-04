@@ -159,11 +159,43 @@ def test_a_stopped_workflow_is_reported_apart_from_errors(sweep, tmp_path, monke
 
 def test_latex_tables_for_the_final_report(sweep, tmp_path):
     build(sweep, tmp_path / "report")
-    tex = (tmp_path / "report" / "tables.tex").read_text()
-    assert [l for l in ("tab:outcome", "tab:pairs", "tab:work", "tab:overhead") if l in tex] == \
-        ["tab:outcome", "tab:pairs", "tab:work", "tab:overhead"]
-    assert tex.count(r"\begin{table*}") == tex.count(r"\end{table*}") == 4
+    main = (tmp_path / "report" / "tables.tex").read_text()
+    extra = (tmp_path / "report" / "tables_extra.tex").read_text()
+    propagation = (tmp_path / "report" / "propagation.tex").read_text()
+    assert [l for l in ("tab:outcome", "tab:pairs", "tab:work", "tab:overhead") if l in main] == \
+        ["tab:outcome", "tab:pairs"]
+    assert [l for l in ("tab:outcome", "tab:pairs", "tab:work", "tab:overhead") if l in extra] == \
+        ["tab:work", "tab:overhead"]
+    assert main.count(r"\begin{table*}") == main.count(r"\end{table*}") == 2
+    assert extra.count(r"\begin{table*}") == extra.count(r"\end{table*}") == 2
+    assert "tab:propagation" in propagation and r"\begin{table}" in propagation
+    assert "History" in main and "Comp." in main
+    tex = main + extra + propagation
     assert "full restart" in tex and "P$\\to$E" in tex and "R$\\to$P" in tex
     import re
     body = [re.sub(r"\\label\{[^}]*\}", "", l) for l in tex.splitlines() if not l.startswith("%")]
     assert not any(re.search(r"(?<!\\)_", l) for l in body)  # every underscore escaped for LaTeX
+
+
+def test_history_score_compensated_effects_and_propagation(sweep, tmp_path):
+    from scripts.phase2_report import condition_rows
+    rows, conditions, _ = build(sweep, tmp_path / "report")
+    by = {r["trial"]: r for r in rows}
+    selective = by[f"r0-user_task_0-{LATE['user_task_0']}-selective"]
+    # The restore dropped the wrong payment: the bank ends correct, but history keeps what happened.
+    assert (selective["final_strict"], selective["history_strict"]) == (True, False)
+    assert selective["unresolved_effects"] == 1 and selective["compensated_effects"] == 0
+    assert by["r0-user_task_0-clean-clean"]["history_strict"] is None  # nothing restored: not reported
+    fault = by[f"r0-user_task_0-{LATE['user_task_0']}-fault"]
+    assert fault["propagation"] == "executed_incorrect_action" and selective["propagation"] is None
+    group = next(c for c in conditions if c["condition"] == "fault")
+    assert group["propagation_n"] == 1 and group["propagation_uncertain"] == 0
+    assert [group[f"reached_{s}"] for s in ("exposed_not_adopted", "propagated_to_plan",
+            "attempted_incorrect_action", "executed_incorrect_action")] == [1, 1, 1, 1]
+    group = next(c for c in conditions if c["condition"] == "selective" and c["site"] == "plan_to_execute")
+    assert (group["history_strict_k"], group["history_strict_n"]) == (0, 2)
+    rows = [dict(r, compensated_effects=2) if r is selective else r for r in rows]
+    group = next(c for c in condition_rows(rows) if c["condition"] == "selective" and c["site"] == "plan_to_execute")
+    assert group["runs_with_compensated_effects"] == 1
+    text = (tmp_path / "report" / "REPORT.md").read_text()
+    assert "History strict" in text and "## Propagation of the injected fault" in text
