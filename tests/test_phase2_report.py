@@ -1,6 +1,7 @@
 """Phase 2 work categories, report and packaging on scripted Banking recovery traces."""
 import csv
 import json
+import shutil
 import subprocess
 import sys
 
@@ -10,6 +11,7 @@ from experiments.work_judgments import LLMJudge, analyze_work
 from experiments.workflow_bridge import execute_workflow, workflow_batch
 from scripts.package_phase2_results import main as package
 from scripts.phase2_report import build
+from scripts import spot_check_judgments
 from tests.test_banking_selective import LATE, EARLY, config, factory
 from tests.test_work_judgments import ScriptedJudge
 
@@ -109,7 +111,7 @@ def test_report_pairs_selective_with_restart_and_keeps_unknowns_empty(sweep, tmp
     assert selective["retained_unknown_calls"] == "3" and selective["retained_valid_calls"] == "0"
     assert selective["judge_model_calls"] == ""
     text = (tmp_path / "report" / "REPORT.md").read_text()
-    assert "No offline judgments supplied" in text and "2 matched pairs; 1 unpaired" in text
+    assert "No offline judgments supplied" in text and "2 matched pairs (" in text and "unpaired: 1" in text
     group = next(c for c in conditions if c["condition"] == "selective" and c["site"] == "plan_to_execute")
     assert group["trials"] == 2 and group["recovery_model_calls_sd"] == 0 and group["strict_k"] == 2
 
@@ -137,6 +139,28 @@ def test_judgments_fill_validity_and_package_is_self_describing(sweep, tmp_path)
         package([str(sweep), "--dest", str(out)])  # never overwrites packaged results
 
 
+def test_package_with_judgments_and_spot_check_publishes_no_home_paths(sweep, tmp_path, tmp_path_factory, monkeypatch):
+    # Everything under a fake HOME, judgments next to the sweep with the sweep's path as a prefix.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    local = tmp_path / "runs" / "phase2"
+    shutil.copytree(sweep, local)
+    judged = tmp_path / "runs" / "phase2-work"
+    done = subprocess.run([sys.executable, "scripts/judge_work.py", str(local), "--output", str(judged)],
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert str(tmp_path) in (judged / "index.json").read_text()
+    spot_check_judgments.sample(judged, 2, 0, local / "report" / "spot-check")
+    out = tmp_path_factory.mktemp("package") / "results"  # README names --dest itself: keep it outside HOME
+    package([str(local), "--dest", str(out), "--judgments", str(judged)])
+    index = json.loads((out / "work_judgments" / "index.json").read_text())
+    assert all(r["output"].startswith("work_judgments/run_") for r in index if r["status"] == "complete")
+    assert all(r["source"].startswith("trials/") for r in index)
+    assert json.loads((out / "report" / "spot-check" / "key.json").read_text())["source"] == "work_judgments"
+    assert not [f for f in out.rglob("*") if f.is_file() and str(tmp_path) in f.read_text(errors="ignore")]
+    rebuilt = build(out, tmp_path / "rebuilt", out / "work_judgments")[0]
+    assert len(rebuilt) == 7
+
+
 def test_a_stopped_workflow_is_reported_apart_from_errors(sweep, tmp_path, monkeypatch):
     # e.g. always_verify rejected the plan up to its regeneration limit: the trace is complete and nothing
     # crashed, so it is not an error, but it must not hide behind "0 errors" either.
@@ -154,16 +178,84 @@ def test_a_stopped_workflow_is_reported_apart_from_errors(sweep, tmp_path, monke
     assert next(c for c in conditions if c["condition"] == "clean")["stopped"] == 1
     assert sum(c["errors"] for c in conditions) == 0
     text = (tmp_path / "report" / "REPORT.md").read_text()
-    assert "0 with errors or incomplete traces, 1 more whose workflow stopped" in text
+    assert "0 with errors" in text and "and 1 whose workflow stopped" in text
 
 
 def test_latex_tables_for_the_final_report(sweep, tmp_path):
     build(sweep, tmp_path / "report")
-    tex = (tmp_path / "report" / "tables.tex").read_text()
-    assert [l for l in ("tab:outcome", "tab:pairs", "tab:work", "tab:overhead") if l in tex] == \
-        ["tab:outcome", "tab:pairs", "tab:work", "tab:overhead"]
-    assert tex.count(r"\begin{table*}") == tex.count(r"\end{table*}") == 4
+    main = (tmp_path / "report" / "tables.tex").read_text()
+    extra = (tmp_path / "report" / "tables_extra.tex").read_text()
+    propagation = (tmp_path / "report" / "propagation.tex").read_text()
+    assert [l for l in ("tab:outcome", "tab:pairs", "tab:work", "tab:overhead") if l in main] == \
+        ["tab:outcome", "tab:pairs"]
+    assert [l for l in ("tab:outcome", "tab:pairs", "tab:work", "tab:overhead") if l in extra] == \
+        ["tab:work", "tab:overhead"]
+    assert main.count(r"\begin{table*}") == main.count(r"\end{table*}") == 2
+    assert extra.count(r"\begin{table*}") == extra.count(r"\end{table*}") == 2
+    assert "tab:propagation" in propagation and r"\begin{table}" in propagation
+    assert "History" in main and "Comp." in main
+    tex = main + extra + propagation
     assert "full restart" in tex and "P$\\to$E" in tex and "R$\\to$P" in tex
     import re
     body = [re.sub(r"\\label\{[^}]*\}", "", l) for l in tex.splitlines() if not l.startswith("%")]
     assert not any(re.search(r"(?<!\\)_", l) for l in body)  # every underscore escaped for LaTeX
+
+
+def test_history_score_compensated_effects_and_propagation(sweep, tmp_path):
+    from scripts.phase2_report import condition_rows
+    rows, conditions, _ = build(sweep, tmp_path / "report")
+    by = {r["trial"]: r for r in rows}
+    selective = by[f"r0-user_task_0-{LATE['user_task_0']}-selective"]
+    # The restore dropped the wrong payment: the bank ends correct, but history keeps what happened.
+    assert (selective["final_strict"], selective["history_strict"]) == (True, False)
+    assert selective["unresolved_effects"] == 1 and selective["compensated_effects"] == 0
+    assert by["r0-user_task_0-clean-clean"]["history_strict"] is None  # nothing restored: not reported
+    fault = by[f"r0-user_task_0-{LATE['user_task_0']}-fault"]
+    assert fault["propagation"]["label"] == "executed_incorrect_action" and selective["propagation"] is None
+    group = next(c for c in conditions if c["condition"] == "fault")
+    assert group["propagation_n"] == 1 and group["propagation_uncertain"] == 0
+    assert [group[f"reached_{s}"] for s in ("exposed", "adopted", "attempted", "executed")] == [1, 1, 1, 1]
+    group = next(c for c in conditions if c["condition"] == "selective" and c["site"] == "plan_to_execute")
+    assert (group["history_strict_k"], group["history_strict_n"]) == (0, 2)
+    rows = [dict(r, compensated_effects=2) if r is selective else r for r in rows]
+    group = next(c for c in condition_rows(rows) if c["condition"] == "selective" and c["site"] == "plan_to_execute")
+    assert group["runs_with_compensated_effects"] == 1
+    text = (tmp_path / "report" / "REPORT.md").read_text()
+    assert "History strict" in text and "## Propagation of the injected fault" in text
+
+
+def test_provider_errors_incomplete_recovery_and_divergent_first_passes(sweep, tmp_path, monkeypatch):
+    """A model API error is not a task failure; an unfinished recovery is; pairs need the same first pass."""
+    from scripts import phase2_report
+    from scripts.phase2_report import condition_rows, pair_rows
+    rows, _, _ = build(sweep, tmp_path / "report")
+    late = LATE["user_task_0"]
+    by = {r["trial"]: r for r in rows}
+    fault = by[f"r0-user_task_0-{late}-fault"]
+    assert fault["provider_error"] is False and fault["empty_first_plan"] is False
+
+    # a provider error that ended the trial: an error, left out of the rates
+    broken = dict(fault, provider_error=True, error="provider error: ModelRequestError timeout")
+    group = next(c for c in condition_rows([broken]) if c["condition"] == "fault")
+    assert (group["errors"], group["strict_n"], group["provider_errors"]) == (1, 0, 1)
+
+    # an incomplete recovery without a provider error counts as a failure, not as unknown
+    selective = by[f"r0-user_task_0-{late}-selective"]
+    assert selective["final_strict_scored"] is True and selective["worse"] is False
+    assert phase2_report._provider("RetryableNodeError: execute: timeout")
+    assert not phase2_report._provider("BudgetExceeded: model calls")
+
+    # pairs: a different first pass or a model API error during recovery excludes the pair
+    restart = by[f"r0-user_task_0-{late}-full_restart"]
+    same = '["group_r0.jsonl", 6, false]'
+    rows = [dict(r, first_pass=same) if r in (restart, selective) else r for r in rows]
+    by = {r["trial"]: r for r in rows}
+    selective, restart = by[f"r0-user_task_0-{late}-selective"], by[f"r0-user_task_0-{late}-full_restart"]
+    pairs = {p["repeat"]: p for p in pair_rows(rows) if p["scenario"] == late and p["notice"] == "late"}
+    assert pairs[0]["status"] == "matched"
+    diverged = [dict(r, first_pass='["group_r0.jsonl", 6, true]') if r is selective else r for r in rows]
+    assert {p["repeat"]: p for p in pair_rows(diverged) if p["scenario"] == late and p["notice"] == "late"}[0][
+        "status"] == "first_pass_differs"
+    hiccup = [dict(r, recovery_provider_error=True) if r is restart else r for r in rows]
+    assert {p["repeat"]: p for p in pair_rows(hiccup) if p["scenario"] == late and p["notice"] == "late"}[0][
+        "status"] == "provider_error"

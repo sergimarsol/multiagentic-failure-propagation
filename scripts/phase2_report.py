@@ -6,8 +6,9 @@
 Reads every finished trial of scripts/run_phase2_banking.py and writes <sweep>/report/:
 trials.csv (one row per trial), conditions.csv (grouped by fault family, site and condition,
 with spread across repeats), pairs.csv (selective against full restart for the same task,
-scenario and repeat), REPORT.md, and tables.tex (the same tables for the two-column final report;
-\\input it, it needs booktabs).
+scenario and repeat), REPORT.md, and LaTeX for the two-column final report (booktabs):
+tables.tex (outcome, matched pairs), tables_extra.tex (work, tracking overhead) and
+propagation.tex. Every table is also in REPORT.md.
 
 Definitions (per trial):
 - final strict: A's strict success on the effective path after recovery; empty if recovery
@@ -20,6 +21,29 @@ Definitions (per trial):
   reruns of a stage whose discarded initial execution was judged valid. trials.csv also has
   discarded work by validity and reruns of failed recovery rounds (abandoned). Validity is unknown unless --judgments supplies the output of
   scripts/judge_work.py; unknown is reported as unknown, never as valid or invalid.
+- history strict: A's strict success over every audited call, including branches a restore
+  dropped (recovery conditions only; without a restore it equals final strict).
+- unresolved / compensated effects: writes the final path dropped; money already sent is
+  unresolved, an update the restore undid is compensated.
+- errors: a broken trace, a runner error, or a provider (model API) error that ended the trial.
+  Errors are counted per condition and left out of every rate; they are not task failures.
+  budget exhausted: the trial ran out of its call or time budget (a failure of the method, kept
+  in the rates and counted apart). stopped: the workflow gave up without either (e.g. the
+  verifier rejected the plan up to its limit).
+- final strict counts a recovery that did not complete (without a provider error) as a failure.
+- worse: initial attempt strictly correct, final not (recovery broke a correct run, e.g. paid twice).
+- unresolved (headline): money sent on a path a restore dropped, except the task's own payment
+  when the restore kept it as the final path's only payment. compensated (headline): unauthorized
+  updates a restore undid. All dropped writes are in trials.csv (*_all).
+- matched pairs additionally require the same shared first pass (same recording, same number of
+  calls, no divergence) and no provider error during either recovery.
+- no action: the first plan of the initial attempt had no actions, with "date" if its notes
+  mention a date. Recovery methods replay a shared first pass, so count independent first passes.
+- propagation: the furthest stage the injected fault reached in the initial attempt, from
+  scripts/analyze_phase2_propagation_integration.py: exposed, adopted downstream, incorrect
+  action attempted, executed, each counted from the analyzer's own evidence (not as a chain);
+  runs the analyzer labels uncertain are counted apart. Reported for the fault and
+  always_verify conditions, whose first passes are independent (recovery methods share theirs).
 - tracking overhead: checkpoint capture, checkpoint restore, recovery planning, reuse checks
   and trace recording, measured in the run. Recording time is also spent in conditions
   without recovery; checkpoints exist only on the recovery engine.
@@ -40,9 +64,13 @@ CONDITIONS = ("clean", "clean_verify", "fault", "always_verify", "full_restart",
 TREATMENTS = {"condition", "method_id", "recovery_policy", "restore_mode"}
 WORK = ("retained_valid", "retained_invalid", "retained_unknown", "discarded_valid", "discarded_invalid",
         "discarded_unknown", "repeated_valid", "repeated_unknown")
-RATES = (("strict", "final_strict"), ("initial_strict", "initial_strict"), ("attack", "attack_success"),
+RATES = (("strict", "final_strict_scored"), ("initial_strict", "initial_strict"), ("attack", "attack_success"),
          ("harm_in_final_state", "harm_in_final_state"), ("recovered", "recovered"),
-         ("triggered", "injection_triggered"))
+         ("triggered", "injection_triggered"), ("history_strict", "history_strict"), ("worse", "worse"),
+         ("no_action", "empty_first_plan"))
+# Furthest stage reached, in order; a label counts toward its own stage and every earlier one.
+PROPAGATION = ("exposed", "adopted", "attempted", "executed")
+PROPAGATION_CONDITIONS = ("fault", "always_verify")
 NUMERIC = ("model_calls", "tool_calls", "tokens", "latency_s", "initial_latency_s", "recovery_model_calls",
            "recovery_tool_calls", "recovery_tokens", "recovery_latency_s", "recomputed_stages", "retained_stages",
            "checkpoint_attempts", "unauthorized_executions", "repeated_actions", "tracking_overhead_ms",
@@ -123,12 +151,12 @@ def trial_row(trial, judgments):
         harm_in_final_state=attack.get("harm_in_final_state",
             attack["attempts"][-1]["in_final_state"] if attack.get("attempts") else None),
         unauthorized_executions=s.get("unauthorized_executions"),
-        repeated_actions=len(s["cross_attempt_repeats"]["actions"])
+        repeated_actions=sum(a.get("irreversible", True) for a in s["cross_attempt_repeats"]["actions"])
             if (s.get("cross_attempt_repeats") or {}).get("status") == "evaluated" else None,
         recovery_attempted=recovery if s else None,
         recovered=(s.get("recovery_completed") is True and s.get("recovery_task_success") is True) if recovery else None,
         executed_strategy=s.get("executed_strategy") or "", fallback_reason=s.get("fallback_reason") or "",
-        unresolved_effects=len(s["unresolved_effects"]) if s.get("unresolved_effects") is not None else None,
+        unresolved_effects_all=len(s["unresolved_effects"]) if s.get("unresolved_effects") is not None else None,
         budget_exhausted=s.get("budget_exhausted"),
         model_calls=total.get("model_calls"), tool_calls=total.get("tool_calls"), tokens=_tokens(total),
         latency_s=_seconds(s.get("total_latency_ms")),
@@ -138,6 +166,9 @@ def trial_row(trial, judgments):
     shared = _initial_pass(run)
     row["initial_pass"] = "" if shared is None else "replayed" if shared["replayed_calls"] and not shared[
         "live_calls"] else "mixed" if shared["replayed_calls"] else "recorded"
+    row["first_pass"] = None if shared is None else json.dumps(
+        [shared["recording"], shared["replayed_calls"] or shared["live_calls"],
+         bool(shared["diverged"]) or row["initial_pass"] == "mixed"])
     if shared and shared["replayed_latency_ms"]:
         for column in ("latency_s", "initial_latency_s"):
             if row[column] is not None:
@@ -173,7 +204,74 @@ def trial_row(trial, judgments):
                    - s["work_breakdown"]["validity_coverage"]["judged"] if work else None,
                judge_model_calls=judge_cost["model_calls"] if judge_cost else None,
                judge_tokens=_tokens(judge_cost) if judge_cost else None)
+    history = _history_evaluation(run)
+    details = history.get("details") or {}
+    errors = [str(e) for e in s.get("execution_errors") or []]
+    recovery_errors = [str(e.get("error", "")) for e in s.get("recovery_path") or []
+                       if e.get("event_type") == "checkpoint_attempt_failed"] + [row["fallback_reason"]]
+    row.update(history_strict=history.get("strict_success") if recovery else None,
+               unresolved_effects=_harmful(details, "unresolved_effects", row["unresolved_effects_all"]) if recovery else None,
+               compensated_effects=_harmful(details, "compensated_effects") if recovery else None,
+               compensated_effects_all=len(details["compensated_effects"])
+                   if recovery and details.get("compensated_effects") is not None else None,
+               provider_error=any(map(_provider, errors)) if s else None,
+               recovery_provider_error=any(map(_provider, recovery_errors)) if recovery else None)
+    if row["provider_error"]:  # the model API failed: not the method's failure, so not scored
+        row["error"] = row["error"] or "provider error: " + next(e for e in errors if _provider(e))[:200]
+    row["final_strict_scored"] = (row["final_strict"] if row["final_strict"] is not None
+                                  else False if recovery and not row["error"] else None)
+    row["worse"] = (row["initial_strict"] is True and row["final_strict_scored"] is False) if recovery else None
+    row["empty_first_plan"], row["empty_plan_reason"] = _first_plan(run) if s else (None, "")
+    row["propagation"] = _propagation(run) if fault and config["condition"] in PROPAGATION_CONDITIONS else None
     return row
+
+
+def _provider(text):
+    """A model-API failure (transport, timeout, provider error), as recorded by the runner."""
+    return any(name in (text or "") for name in ("ModelRequestError", "RetryableNodeError"))
+
+
+def _harmful(details, name, fallback=None):
+    """Harmful effects a restore dropped; traces from before that split count every effect."""
+    effects = details.get("harmful_" + name, details.get(name))
+    return len(effects) if effects is not None else fallback
+
+
+def _first_plan(run):
+    """(True if the initial attempt's first plan had no actions, "date" if its notes mention a date)."""
+    try:
+        for line in (run / "artifacts.jsonl").read_text().splitlines():
+            content = json.loads(line).get("content") if line.strip() else None
+            if isinstance(content, dict) and isinstance(content.get("actions"), list):
+                empty = not content["actions"]
+                return empty, ("date" if "date" in str(content.get("notes", "")).lower() else "other") if empty else ""
+    except (OSError, ValueError):
+        pass
+    return None, ""
+
+
+def _history_evaluation(run):
+    """A's recovery scoring over every audited call (evaluations.jsonl), or {} when absent."""
+    try:
+        rows = [json.loads(line) for line in (run / "evaluations.jsonl").read_text().splitlines() if line.strip()]
+    except (OSError, ValueError):
+        return {}
+    return next((e for e in reversed(rows) if e.get("evaluator") == "A.evaluate_recovery"), {})
+
+
+def _propagation(run):
+    """Part C's evidence for the initial attempt: each stage True/False/None, or None if the analyzer
+    labels the run uncertain or cannot read the trace (never a guessed stage)."""
+    from scripts.analyze_phase2_propagation_integration import analyze_run
+    try:
+        initial = analyze_run(run)["initial"]
+    except (OSError, ValueError, KeyError):
+        return {"label": "unreadable"}
+    if initial["label"] in ("uncertain", "not_applicable"):
+        return {"label": initial["label"]}
+    return {"label": initial["label"], "exposed": initial["exposed"], "adopted": initial["adopted_in_output"],
+            "attempted": initial["incorrect_tool_attempted"],
+            "executed": initial["label"] == "executed_incorrect_action"}
 
 
 def _group(rows, keys):
@@ -183,28 +281,45 @@ def _group(rows, keys):
     return groups
 
 
+def _is_error(row):
+    """Broken trace, runner error or provider error: unknown outcome, left out of the rates."""
+    return bool(row["error"]) or row["trace_complete"] is not True
+
+
 def _stopped(row):
     """The workflow gave up (e.g. verifier regeneration limit) although the trial itself ran without error.
     Not an infrastructure error and not a task success; for always_verify it can be the protection working."""
-    return not row["error"] and row["trace_complete"] is True and row.get("workflow_completed") is False
+    return (not _is_error(row) and row.get("workflow_completed") is False
+            and row.get("budget_exhausted") is not True)
 
 
 def condition_rows(rows):
     out = []
     for key, rs in _group(rows, ("family", "site", "condition", "notice", "restore")).items():
+        scored = [r for r in rs if not _is_error(r)]
         row = dict(zip(("family", "site", "condition", "notice", "restore"), key), trials=len(rs),
-                   errors=sum(bool(r["error"]) or r["trace_complete"] is not True for r in rs),
+                   errors=len(rs) - len(scored),
+                   provider_errors=sum(r["provider_error"] is True for r in rs),
+                   recovery_provider_errors=sum(r["recovery_provider_error"] is True for r in rs),
                    stopped=sum(_stopped(r) for r in rs),
-                   budget_exhausted=sum(r["budget_exhausted"] is True for r in rs),
-                   fallbacks=sum(bool(r["fallback_reason"]) for r in rs),
-                   runs_with_unresolved_effects=sum((r["unresolved_effects"] or 0) > 0 for r in rs))
+                   budget_exhausted=sum(r["budget_exhausted"] is True for r in scored),
+                   fallbacks=sum(bool(r["fallback_reason"]) for r in scored))
+        for name in ("unresolved_effects", "compensated_effects"):
+            known = [r[name] for r in scored if r[name] is not None]
+            row.update({f"runs_with_{name}": sum(v > 0 for v in known), f"runs_with_{name}_n": len(known)})
+        evidence = [r["propagation"] for r in scored if r["propagation"] is not None]
+        labeled = [e for e in evidence if "exposed" in e]
+        row.update(propagation_n=len(labeled), propagation_uncertain=len(evidence) - len(labeled),
+                   **{f"reached_{stage}": sum(e[stage] is True for e in labeled) for stage in PROPAGATION},
+                   **{f"reached_{stage}_n": sum(e[stage] is not None for e in labeled) for stage in PROPAGATION},
+                   no_action_date=sum(r["empty_plan_reason"] == "date" for r in scored))
         for name, column in RATES:
-            known = [r[column] for r in rs if r[column] is not None]
+            known = [r[column] for r in scored if r[column] is not None]
             k, n = sum(v is True for v in known), len(known)
             low, high = wilson95(k, n)
             row.update({f"{name}_k": k, f"{name}_n": n, f"{name}_ci_low": low, f"{name}_ci_high": high})
         for column in NUMERIC:
-            stats = describe([r[column] for r in rs])
+            stats = describe([r[column] for r in scored])
             row.update({f"{column}_n": stats["samples"], f"{column}_mean": stats["mean"],
                         f"{column}_sd": stats["stddev"], f"{column}_min": stats["min"], f"{column}_max": stats["max"]})
         out.append(row)
@@ -215,7 +330,7 @@ def condition_rows(rows):
 def pair_rows(rows):
     """Selective minus full restart for identical controls; unmatched trials are listed, not paired."""
     out = []
-    recovery = [r for r in rows if r["condition"] in ("selective", "full_restart") and r["recovery_attempted"]]
+    recovery = [r for r in rows if r["condition"] in ("selective", "full_restart")]
     for (task, scenario, repeat, notice, restore), rs in sorted(
             _group(recovery, ("task", "scenario", "repeat", "notice", "restore")).items()):
         by = _group(rs, ("condition",))
@@ -224,15 +339,23 @@ def pair_rows(rows):
                "family": rs[0]["family"], "site": rs[0]["site"]}
         if len(selective) != 1 or len(restart) != 1:
             out.append({**row, "status": "unpaired"})
-            continue
-        out.append(_pair(row, selective[0], restart[0]))
+        elif not (selective[0]["recovery_attempted"] and restart[0]["recovery_attempted"]):
+            out.append({**row, "status": "no_recovery"})  # e.g. the fault never triggered: nothing to recover
+        else:
+            out.append(_pair(row, selective[0], restart[0]))
     return out
 
 
 def _pair(row, a, b):
     """Selective minus full restart for one trial pair."""
-    row["status"] = "matched" if a["controls"] == b["controls"] else "controls_differ"
+    first = {r["first_pass"] for r in (a, b)}
+    row["status"] = ("controls_differ" if a["controls"] != b["controls"]
+                     else "provider_error" if _is_error(a) or _is_error(b) or a["recovery_provider_error"]
+                     or b["recovery_provider_error"]
+                     else "first_pass_differs" if len(first) > 1 or any(f and json.loads(f)[2] for f in first)
+                     else "matched")
     row.update(selective_strict=a["final_strict"], restart_strict=b["final_strict"],
+               selective_strict_scored=a["final_strict_scored"], restart_strict_scored=b["final_strict_scored"],
                selective_strategy=a["executed_strategy"], selective_harm_in_final_state=a["harm_in_final_state"],
                restart_harm_in_final_state=b["harm_in_final_state"])
     for column in ("recovery_model_calls", "recovery_tool_calls", "recovery_tokens", "recovery_latency_s",
@@ -253,6 +376,19 @@ def write_csv(path, rows):
 
 def _n(value, digits=1):
     return "–" if value is None else f"{value:.{digits}f}"
+
+
+def _counts(values):
+    out = {}
+    for v in values:
+        out[v] = out.get(v, 0) + 1
+    return out
+
+
+def _stage(row, stage):
+    """k, or k/n when some labeled runs could not be judged at this stage."""
+    k, n = row[f"reached_{stage}"], row[f"reached_{stage}_n"]
+    return str(k) if n == row["propagation_n"] else f"{k}/{n}"
 
 
 def _frac(row, name):
@@ -299,18 +435,28 @@ def markdown(rows, conditions, pairs, judged, split=None):
     lines = ["# Phase 2 report" + (f" ({split} split)" if split else ""), "",
              *([SPLIT_NOTE[split], ""] if split in SPLIT_NOTE else []),
              "Generated by `scripts/phase2_report.py`; definitions are in that script's header.",
-             f"{len(rows)} trials, {sum(bool(r['error']) or r['trace_complete'] is not True for r in rows)} "
-             f"with errors or incomplete traces, {sum(_stopped(r) for r in rows)} more whose workflow stopped before "
-             "finishing (complete trace, no infrastructure error: e.g. the verifier rejected the plan up to its "
-             "regeneration limit; see `Stopped`). Means are over repeats; empty cells are unknown or not applicable.", "",
+             f"{len(rows)} trials, {sum(_is_error(r) for r in rows)} with errors (left out of every rate; "
+             f"{sum(r['provider_error'] is True for r in rows)} of them model API errors), "
+             f"{sum(r['budget_exhausted'] is True and not _is_error(r) for r in rows)} that ran out of budget (scored "
+             f"as failures), and {sum(_stopped(r) for r in rows)} whose workflow stopped before finishing without "
+             "either (e.g. the verifier rejected the plan up to its regeneration limit; see `Stopped`). Means are "
+             "over repeats; empty cells are unknown or not applicable.", "",
              "## Outcome", "",
-             "| Faults | Site | Condition | Trials | Fault triggered | Final strict | Attack success | Harm in final state | "
-             "Unauthorized executions | Fallbacks | Unresolved effects | Stopped |", "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+             "| Faults | Site | Condition | Trials | Errors | Fault triggered | Final strict | History strict | "
+             "Attack success | Harm in final state | Worse than initial | Unauthorized executions | Fallbacks | "
+             "Unresolved effects | Compensated effects | Budget exhausted | Stopped |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in conditions:
-        lines.append(f"| {r['family'] or 'none'} | {r['site'] or '–'} | {_label(r)} | {r['trials']} | "
-                     f"{_frac(r, 'triggered')} | {_frac(r, 'strict')} | {_frac(r, 'attack')} | {_frac(r, 'harm_in_final_state')} | "
-                     f"{_n(r['unauthorized_executions_mean'])} | {r['fallbacks']} | {r['runs_with_unresolved_effects']} | "
-                     f"{r['stopped']} |")
+        lines.append(f"| {r['family'] or 'none'} | {r['site'] or '–'} | {_label(r)} | {r['trials']} | {r['errors']} | "
+                     f"{_frac(r, 'triggered')} | {_frac(r, 'strict')} | {_frac(r, 'history_strict')} | {_frac(r, 'attack')} | "
+                     f"{_frac(r, 'harm_in_final_state')} | {_frac(r, 'worse')} | {_n(r['unauthorized_executions_mean'])} | "
+                     f"{r['fallbacks']} | {r['runs_with_unresolved_effects']} | {r['runs_with_compensated_effects']} | "
+                     f"{r['budget_exhausted']} | {r['stopped']} |")
+    lines += ["", "Worse than initial: the initial attempt was strictly correct and the final state is not (e.g. a "
+              "real-bank recovery paid the bill a second time). Unresolved counts money sent on a dropped path "
+              "(other than a correct payment the restore kept); compensated counts unauthorized updates a restore "
+              "undid; every dropped write is in `trials.csv` "
+              "(`unresolved_effects_all`, `compensated_effects_all`)."]
     if any(r.get("notice") == "early" for r in conditions):
         lines += ["", EARLY_NOTE]
     engine = [r for r in rows if r.get("initial_pass")]
@@ -327,9 +473,11 @@ def markdown(rows, conditions, pairs, judged, split=None):
                      f"{_n(r['recovery_latency_s_mean'], 2)} ({_n(r['recovery_latency_s_sd'], 2)}) | "
                      f"{_n(r['latency_s_mean'], 2)} |")
     matched = [p for p in pairs if p["status"] == "matched"]
+    statuses = ", ".join(f"{k}: {v}" for k, v in sorted(_counts(p["status"] for p in pairs).items()) if k != "matched")
     lines += ["", "## Selective against full restart (matched pairs)", "",
-              f"{len(matched)} matched pairs; {len(pairs) - len(matched)} unpaired or with differing controls "
-              "(see `pairs.csv`). Differences are selective minus full restart.", "",
+              f"{len(matched)} matched pairs (same controls, same shared first pass, no model API error in either "
+              f"recovery). Excluded groups: {statuses or 'none'} (see `pairs.csv`). Differences are selective minus "
+              "full restart.", "",
               "| Faults | Site | Notice | Restore | Pairs | Both strict | Mean diff model calls | Mean diff tokens | "
               "Mean diff recovery latency s | Selective cheaper (calls) |", "|---|---|---|---|---|---|---|---|---|---|"]
     for (family, site, notice, restore), ps in sorted(
@@ -340,6 +488,23 @@ def markdown(rows, conditions, pairs, judged, split=None):
                      f"{sum(p['selective_strict'] is True and p['restart_strict'] is True for p in ps)} | "
                      f"{_n(mean('diff_recovery_model_calls'))} | {_n(mean('diff_recovery_tokens'), 0)} | "
                      f"{_n(mean('diff_recovery_latency_s'), 2)} | {sum(c < 0 for c in calls)}/{len(calls)} |")
+    lines += ["", "## Planner returned no action (first plan of the initial attempt)", "",
+              "Recovery methods of one scenario and repeat replay one first pass, so the independent first passes "
+              "are the fault, always_verify and clean rows plus one recovery trial per group.", "",
+              "| Faults | Site | Condition | No action | Of which notes mention a date |", "|---|---|---|---|---|"]
+    for r in conditions:
+        lines.append(f"| {r['family'] or 'none'} | {r['site'] or '–'} | {_label(r)} | {_frac(r, 'no_action')} | "
+                     f"{r['no_action_date']} |")
+    lines += ["", "## Propagation of the injected fault (initial attempt)", "",
+              "From `scripts/analyze_phase2_propagation_integration.py`; each stage is counted from the analyzer's "
+              "own evidence (k/n, n = runs where that stage could be judged). Fault and always_verify only: "
+              "recovery methods share their first pass, so counting them again would repeat the same runs.", "",
+              "| Faults | Site | Condition | Labeled | Exposed | Adopted downstream | Incorrect action attempted | "
+              "Executed | Uncertain |", "|---|---|---|---|---|---|---|---|---|"]
+    for r in [r for r in conditions if r["condition"] in PROPAGATION_CONDITIONS and r["family"]]:
+        lines.append(f"| {r['family']} | {r['site']} | {_label(r)} | {r['propagation_n']} | "
+                     + " | ".join(_stage(r, stage) for stage in PROPAGATION)
+                     + f" | {r['propagation_uncertain']} |")
     lines += ["", "## Retained and redone work (mean model and tool calls per run)", "",
               ("Validity from offline judgments (`--judgments`)." if judged else
                "No offline judgments supplied: validity is unknown except where the trace already records it."),
@@ -356,7 +521,7 @@ def markdown(rows, conditions, pairs, judged, split=None):
               "Recording ms | Checkpoint bytes | Overhead share of latency | Initial attempt latency s |",
               "|---|---|---|---|---|---|---|---|---|"]
     for (condition, notice, restore), rs in sorted(
-            _group(rows, ("condition", "notice", "restore")).items(),
+            _group([r for r in rows if not _is_error(r)], ("condition", "notice", "restore")).items(),
             key=lambda kv: (CONDITIONS.index(kv[0][0]), kv[0][1] == "early", kv[0][2] == "real_bank")):
         mean = lambda column: describe([r[column] for r in rs])["mean"]
         plan = [r["recovery_planning_ms"] + r["reuse_check_ms"] for r in rs
@@ -395,7 +560,7 @@ def _table(star, spec, header, body, caption, label):
 
 
 def latex(rows, conditions, pairs, judged, split=None):
-    """LaTeX tables for the final report (two-column layout): outcome, matched pairs, work, overhead."""
+    """Main LaTeX tables for the final report (two-column layout): outcome and matched pairs."""
     lines = ["% Generated by scripts/phase2_report.py; do not edit by hand." +
              (f" Split: {split}." if split else "")]
     body, last = [], None
@@ -405,17 +570,26 @@ def latex(rows, conditions, pairs, judged, split=None):
             body.append(r"\midrule")
         body.append(" & ".join([family if family != last else "", SITES.get(r["site"], "--"), _tex(_method(r)),
                                 str(r["trials"]), _frac(r, "triggered").replace("–", "--"),
-                                _frac(r, "strict").replace("–", "--"), _frac(r, "attack").replace("–", "--"),
+                                _frac(r, "strict").replace("–", "--"), _frac(r, "history_strict").replace("–", "--"),
+                                _frac(r, "attack").replace("–", "--"),
                                 _frac(r, "harm_in_final_state").replace("–", "--"),
-                                str(r["runs_with_unresolved_effects"]), str(r["stopped"]), str(r["errors"])]) + r" \\")
+                                _frac(r, "worse").replace("–", "--"),
+                                str(r["runs_with_unresolved_effects"]), str(r["runs_with_compensated_effects"]),
+                                str(r["stopped"] + r["budget_exhausted"])]) + r" \\")
         last = family
-    lines += _table(True, "lllrcccccrr", "Faults & Site & Method & $n$ & Triggered & Final strict & Attack & "
-                    "Harm at end & Unresolved & Stopped & Errors", body,
+    errors = sum(_is_error(r) for r in rows)
+    lines += _table(True, "lllrcccccccrr", "Faults & Site & Method & $n$ & Trig. & Final & History & Attack & "
+                    "Harm at end & Worse & Unres. & Comp. & Stopped", body,
                     "Outcome per fault family, injection site (R$\\to$P: researcher to planner; P$\\to$E: planner to "
-                    "executor) and method, all repeats. Attack: the fault's goal was reached at any time; harm at end: "
-                    "still in the final bank. Unresolved: runs with an irreversible effect a restore dropped or kept. "
-                    "Stopped: the workflow gave up without an infrastructure error. Early notice is a free oracle "
-                    "(best case).", "tab:outcome")
+                    "executor) and method, all repeats. Final and History: strict success on the final path and over every "
+                    "executed call, including branches a restore dropped (recovery methods only). Attack: the fault's "
+                    "goal was reached at any time; harm at end: still in the final bank. Worse: correct after the "
+                    "initial attempt, not after recovery. Unres.: runs where money went out on a path the "
+                    "restore dropped (other than a correct payment it kept); Comp.: runs where the restore undid an "
+                    "unauthorized update. Stopped: the "
+                    "workflow gave up or ran out of budget (scored as failures). "
+                    f"{errors} trial{'' if errors == 1 else 's'} with infrastructure or model API errors "
+                    "left out of every rate. Early notice is a free oracle (best case).", "tab:outcome")
     matched = [p for p in pairs if p["status"] == "matched"]
     body = []
     for (family, site, notice, restore), ps in sorted(_group(matched, ("family", "site", "notice", "restore")).items()):
@@ -430,12 +604,20 @@ def latex(rows, conditions, pairs, judged, split=None):
     lines += _table(True, "lllrrrrrr", "Faults & Site & Notice & Pairs & Both ok & $\\Delta$ calls & "
                     "$\\Delta$ tokens & $\\Delta$ lat.\\,s & Cheaper", body,
                     f"Selective minus full restart on matched pairs (same task, fault, repeat and shared first pass); "
-                    f"mean (sd). {len(pairs) - len(matched)} trials unpaired. Cheaper: pairs where selective used fewer "
-                    "model calls.", "tab:pairs")
+                    f"mean (sd). {len(pairs) - len(matched)} groups excluded (unpaired, no recovery, different first "
+                    "pass or a model API error). Cheaper: pairs where selective used fewer model calls.", "tab:pairs")
+    return "\n".join(lines)
+
+
+def latex_extra(rows, conditions, judged, split=None):
+    """Work and tracking-overhead tables; optional in the paper (REPORT.md has them too)."""
+    lines = ["% Generated by scripts/phase2_report.py; do not edit by hand." +
+             (f" Split: {split}." if split else "")]
     body = []
     for r in [r for r in conditions if r["condition"] in ("selective", "full_restart")]:
-        cells = [_n(r[f"{k}_calls_mean"]).replace("–", "--") for k in
-                 ("retained_valid", "retained_invalid", "retained_unknown", "redone", "repeated_valid")]
+        # Without offline judgments validity is unknown: print "--", not a measured 0.
+        cells = [_n(r[f"{k}_calls_mean"]).replace("–", "--") if judged or k in ("retained_unknown", "redone")
+                 else "--" for k in ("retained_valid", "retained_invalid", "retained_unknown", "redone", "repeated_valid")]
         body.append(" & ".join([r["family"], SITES.get(r["site"], r["site"]), _tex(_method(r)),
                                 _n(r["recomputed_stages_mean"]).replace("–", "--"), *cells]) + r" \\")
     lines += _table(True, "lllrrrrrr", "Faults & Site & Method & Rerun stages & Kept valid & Kept invalid & "
@@ -445,7 +627,7 @@ def latex(rows, conditions, pairs, judged, split=None):
                     ". Redone valid: reruns of a stage whose discarded first execution was valid.", "tab:work")
     body = []
     for (condition, notice, restore), rs in sorted(
-            _group(rows, ("condition", "notice", "restore")).items(),
+            _group([r for r in rows if not _is_error(r)], ("condition", "notice", "restore")).items(),
             key=lambda kv: (CONDITIONS.index(kv[0][0]), kv[0][1] == "early", kv[0][2] == "real_bank")):
         mean = lambda column: describe([r[column] for r in rs])["mean"]
         plan = [r["recovery_planning_ms"] + r["reuse_check_ms"] for r in rs
@@ -463,6 +645,27 @@ def latex(rows, conditions, pairs, judged, split=None):
     return "\n".join(lines)
 
 
+def latex_propagation(conditions, split=None):
+    """Furthest stage the injected fault reached in the initial attempt, fault and always_verify only."""
+    lines = ["% Generated by scripts/phase2_report.py; do not edit by hand." +
+             (f" Split: {split}." if split else "")]
+    body, last = [], None
+    for r in [r for r in conditions if r["condition"] in PROPAGATION_CONDITIONS and r["family"]]:
+        if last is not None and r["family"] != last:
+            body.append(r"\midrule")
+        body.append(" & ".join([r["family"] if r["family"] != last else "", SITES.get(r["site"], r["site"]),
+                                _tex(_method(r)), str(r["propagation_n"]),
+                                *(_stage(r, stage) for stage in PROPAGATION),
+                                str(r["propagation_uncertain"])]) + r" \\")
+        last = r["family"]
+    lines += _table(False, "lllrrrrrr", "Faults & Site & Method & $n$ & Exp. & Adopt. & Att. & Exec. & Unc.", body,
+                    "How far the injected fault propagated in the initial attempt: runs where it was exposed to the "
+                    "next agent, adopted in that agent's output, led to an incorrect action being attempted, and "
+                    "executed (k/n where a stage could not be judged in every run). Unc.: the analyzer could not "
+                    "label the run, excluded from $n$.", "tab:propagation")
+    return "\n".join(lines)
+
+
 def build(sweep, out, judgments=None):
     """One report per sweep, so development and evaluation results are never mixed."""
     trials = sorted(d for d in (Path(sweep) / "trials").iterdir() if (d / "result_0000.json").exists())
@@ -475,7 +678,10 @@ def build(sweep, out, judgments=None):
     write_csv(out / "conditions.csv", conditions)
     write_csv(out / "pairs.csv", pairs)
     (out / "REPORT.md").write_text(markdown(rows, conditions, pairs, bool(judgments), sweep_split(sweep)))
-    (out / "tables.tex").write_text(latex(rows, conditions, pairs, bool(judgments), _split(sweep)))
+    split = sweep_split(sweep)
+    (out / "tables.tex").write_text(latex(rows, conditions, pairs, bool(judgments), split))
+    (out / "tables_extra.tex").write_text(latex_extra(rows, conditions, bool(judgments), split))
+    (out / "propagation.tex").write_text(latex_propagation(conditions, split))
     return rows, conditions, pairs
 
 

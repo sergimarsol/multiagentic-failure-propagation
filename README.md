@@ -84,20 +84,20 @@ after the freeze. Keep each split in its own `--output` directory, never under a
 mix them.
 
 ```bash
-uv run python scripts/run_phase2_banking.py --scripted --smoke --output runs/p2-check      # pipeline check, no model
+uv run python scripts/run_phase2_part_c.py --scripted --smoke --output runs/p2-check       # pipeline check, no model
 
 export TRITONAI_API_KEY=...                                                                 # key only in the shell
-uv run python scripts/run_phase2_banking.py --profile configs/phase1_final.json --split dev --repeats 3 --output runs/p2-dev
-uv run python scripts/run_phase2_banking.py --profile configs/phase1_final.json --split eval --repeats 5 --output runs/p2-eval
+uv run python scripts/run_phase2_part_c.py --profile configs/phase1_final.json --split dev --repeats 3 --output runs/p2-dev
+uv run python scripts/run_phase2_part_c.py --profile configs/phase1_final.json --split eval --repeats 5 --output runs/p2-eval
 
 uv run python scripts/judge_work.py runs/p2-eval --output runs/p2-eval-work                # work validity (rules; --llm: docs/OFFLINE_WORK_JUDGMENTS.md)
-uv run python scripts/phase2_report.py runs/p2-eval --judgments runs/p2-eval-work          # report/ incl. tables.tex
+uv run python scripts/phase2_finish.py runs/p2-eval --judgments runs/p2-eval-work --overleaf ../overleaf-report  # report, stats, figure, spot-check sample
 uv run python scripts/package_phase2_results.py runs/p2-eval --judgments runs/p2-eval-work # -> results/phase2/
 ```
 
 Like Phase 1, a sweep refuses uncommitted changes, records the commit and settings, and resumes when rerun with the
 same command. `report/` has `trials.csv`, `conditions.csv`, `pairs.csv` (selective against full restart on the same
-shared first pass), `REPORT.md` and `tables.tex` for the final report; definitions are in the header of
+shared first pass), `REPORT.md` and the LaTeX tables for the final report; definitions are in the header of
 `scripts/phase2_report.py`.
 
 ## B: agent workflow

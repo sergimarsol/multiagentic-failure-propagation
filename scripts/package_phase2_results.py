@@ -94,12 +94,21 @@ def main(argv=None):
     report = (sweep / "report" / "REPORT.md").read_text()
     (staging / "README.md").write_text(readme(info, model, report, rows, interrupted, bool(a.judgments),
                                                   _shown(dest)))
-    # Paths inside the package are relative to it, so no local username or folder is published.
+    # Paths inside the package are relative to it, so no local username or folder is published. The
+    # judgments (work_judgments/index.json outputs, spot-check key) are rewritten first: their directory
+    # may share the sweep's path as a prefix (runs/phase2-work next to runs/phase2).
+    rewrites = []
+    if a.judgments:
+        rewrites += [(str(a.judgments.resolve()) + "/", "work_judgments/"), (str(a.judgments.resolve()), "work_judgments")]
+    rewrites += [(str(sweep) + "/", ""), (str(sweep), ".")]
     for path in staging.rglob("*"):
         if path.is_file() and path.suffix in {".json", ".jsonl", ".csv", ".md", ".txt"}:
             text = path.read_text(encoding="utf-8")
-            if str(sweep) in text:
-                path.write_text(text.replace(str(sweep) + "/", "").replace(str(sweep), "."), encoding="utf-8")
+            new = text
+            for old, relative in rewrites:
+                new = new.replace(old, relative)
+            if new != text:
+                path.write_text(new, encoding="utf-8")
     home = str(Path.home())
     local = [str(f.relative_to(staging)) for f in staging.rglob("*")
              if f.is_file() and home in f.read_text(encoding="utf-8", errors="ignore")]

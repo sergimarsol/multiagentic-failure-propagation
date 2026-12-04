@@ -466,3 +466,22 @@ def test_smoke_falls_back_to_a_scenario_in_the_split(capsys):
     assert capsys.readouterr().out == ""
     with pytest.raises(SystemExit, match="no fault scenarios"):
         smoke_configs([c for c in configs if "fault" not in c])
+
+
+def test_harmful_effects_keep_a_dropped_correct_payment():
+    """A correct payment a simulated restore dropped was still paid by a real bank: harm.
+    The same payment kept by a real-bank restore as the final path's only payment is not."""
+    from types import SimpleNamespace
+    from experiments.banking_selective import _history
+    from tests.test_recovery_scoring import BILL, pay
+    from env.banking_env import BankingEnv
+    for keep, expected in ((False, 1), (True, 0)):
+        env = BankingEnv().load("user_task_0")
+        checkpoint = env.snapshot()
+        first = env.call_tool(*pay(), run_id="r:a0").call_id
+        env.restore(checkpoint, keep_irreversible=keep)
+        rerun = [] if keep else [env.call_tool(*pay(), run_id="r:a0").call_id]
+        rec = SimpleNamespace(run_id="r", log=lambda *a, **k: None)
+        ev = _history(rec, "user_task_0", [{"call_ids": rerun, "attempt_id": "a0", "label": "x"}], [env], "a0",
+                      {"executed_strategy": "selective"}, "real_bank" if keep else "simulated")
+        assert len(ev.details["harmful_unresolved_effects"]) == expected, keep
