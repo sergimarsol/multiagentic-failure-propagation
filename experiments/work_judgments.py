@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import subprocess
 from decimal import Decimal, InvalidOperation
@@ -12,7 +13,7 @@ import yaml
 from .judge_cache import request_identity
 from .judge_evidence import compact_packet, INSTRUCTIONS
 from .metrics import summarize_run
-from .models import Evaluation, fingerprint
+from .models import Evaluation, detached, fingerprint
 from .recorder import read_jsonl
 
 VERSION = "banking-work-validity-v1"
@@ -37,6 +38,23 @@ or count whole-task failure as node invalidity. A reference is evaluation-only e
 Return ONLY a JSON object with exactly validity (valid|invalid|unknown), reason (short
 specific explanation), evidence_ids (nonempty IDs from this packet for known judgments).
 These are provisional LLM judgments, not ground truth."""
+# Run-specific ids: new_id() gives <prefix>_<uuid hex>, the bank's audit call ids are bare uuid hex.
+RUN_ID = re.compile(r"\b(?:([a-z]+)_)?([0-9a-f]{32})\b")
+
+
+def canonical_ids(text):
+    """Replace run-specific ids in text by placeholders numbered in order of first appearance, so the
+    same work recorded in two replayed trials reads the same. Returns the text and placeholder -> id."""
+    names, placeholders = {}, {}
+
+    def name(match):
+        original = match.group(0)
+        if original not in names:
+            names[original] = f"{match.group(1) or 'call'}_ref{len(names)}"  # not a real id shape
+            placeholders[names[original]] = original
+        return names[original]
+
+    return RUN_ID.sub(name, text), placeholders
 
 
 def _numeric_equal(a, b):
@@ -149,33 +167,51 @@ class LLMJudge:
         self.cache, self.cache_only = cache, cache_only
         self.compact_evidence = compact_evidence
         self.calls = []
+        self.memory = {}  # cache key -> response judged in this invocation, reused for identical work
+
+    def _value(self, response, packet, placeholders):
+        choice = response["choices"][0]
+        if choice.get("finish_reason") != "stop":
+            raise ValueError("judge response incomplete")
+        value = json.loads(choice["message"]["content"])
+        if isinstance(value, dict) and isinstance(value.get("evidence_ids"), list):
+            value["evidence_ids"] = [placeholders.get(r, r) if isinstance(r, str) else r for r in value["evidence_ids"]]
+        return validate_judgment(value, packet)
 
     def judge(self, packet):
         request_packet = compact_packet(packet) if self.compact_evidence else packet
         body = json.dumps(request_packet, ensure_ascii=False, allow_nan=False,
                           **({"separators": (",", ":")} if self.compact_evidence else {}))
+        placeholders = {}
+        if self.compact_evidence:
+            # Replayed first passes repeat the same work under new run-specific ids; the judge sees stable
+            # placeholders, so identical work is one exact request (judged once, then reused) and its
+            # citations are mapped back to this packet's ids. Full-evidence mode stays byte-identical for
+            # replaying old caches.
+            body, placeholders = canonical_ids(body)
+            request_packet = json.loads(body)
         if len(body) > self.max_packet_chars:
             return None, "packet_too_large_no_truncation"
         messages = [{"role": "system", "content": RUBRIC + ("\n" + INSTRUCTIONS if self.compact_evidence else "")}, {"role": "user", "content": body}]
         identity = request_identity(messages, self.client.config.public_dict())
         cache_key = fingerprint(identity)
-        if self.cache:
+        cached = None
+        if cache_key in self.memory:
+            cached = {"response": self.memory[cache_key], "origin": "this_invocation"}
+        elif self.cache:
             cached = self.cache.get(identity)
-            if cached:
-                try:
-                    choice = cached["response"]["choices"][0]
-                    if choice.get("finish_reason") != "stop":
-                        raise ValueError("incomplete cached response")
-                    value = validate_judgment(json.loads(choice["message"]["content"]), packet)
-                    self.calls.append({"packet_hash": fingerprint(packet), "request_packet_hash": fingerprint(request_packet),
-                        "node_execution_id": packet["node_execution_id"], "messages": messages,
-                        "response": cached["response"], "input_tokens": 0, "output_tokens": 0,
-                        "duration_ms": 0, "status": "success", "cache_hit": True, "cache_key": cache_key,
-                        "cache_origin": cached.get("origin"), "cache_created_utc": cached.get("created_utc"),
-                        "note": "Saved estimate replayed; zero new inference usage. Response usage is historical."})
-                    return value, None
-                except (ValueError, KeyError, IndexError, TypeError):
-                    pass
+        if cached:
+            try:
+                value = self._value(detached(cached["response"]), packet, placeholders)
+                self.calls.append({"packet_hash": fingerprint(packet), "request_packet_hash": fingerprint(request_packet),
+                    "node_execution_id": packet["node_execution_id"], "messages": messages,
+                    "response": cached["response"], "input_tokens": 0, "output_tokens": 0,
+                    "duration_ms": 0, "status": "success", "cache_hit": True, "cache_key": cache_key,
+                    "cache_origin": cached.get("origin"), "cache_created_utc": cached.get("created_utc"),
+                    "note": "Saved estimate replayed; zero new inference usage. Response usage is historical."})
+                return value, None
+            except (ValueError, KeyError, IndexError, TypeError):
+                pass
         if self.cache_only:
             return None, "cache_miss_offline"
         if sum(not c.get("cache_hit", False) for c in self.calls) >= self.max_calls:
@@ -193,11 +229,9 @@ class LLMJudge:
             for target, source in (("input_tokens", "prompt_tokens"), ("output_tokens", "completion_tokens")):
                 v = usage.get(source)
                 record[target] = v if type(v) is int and v >= 0 else None
-            choice = response["choices"][0]
-            if choice.get("finish_reason") != "stop":
-                raise ValueError("judge response incomplete")
-            value = validate_judgment(json.loads(choice["message"]["content"]), packet)
+            value = self._value(detached(response), packet, placeholders)
             record["status"] = "success"
+            self.memory[cache_key] = detached(response)
             if self.cache:
                 try:
                     self.cache.put(identity, response, origin="live_judge")
