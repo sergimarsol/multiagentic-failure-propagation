@@ -52,7 +52,7 @@ def main():
     p.add_argument("--api-key-env", default="TRITONAI_API_KEY")
     p.add_argument("--max-judge-calls", type=int, help="shared cap for this entire invocation, required with --llm")
     p.add_argument("--max-packet-chars", type=int, default=80000)
-    p.add_argument("--judge-max-tokens", type=int, default=1024)
+    p.add_argument("--judge-max-tokens", type=int, default=4096, help="1024 truncated about 310 deepseek answers on eval")
     p.add_argument("--judge-timeout", type=float, default=120)
     p.add_argument("--order-seed", type=int, default=0, help="seed for the order trials are judged in")
     a = p.parse_args()

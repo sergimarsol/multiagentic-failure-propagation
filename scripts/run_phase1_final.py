@@ -152,7 +152,8 @@ def main(plan=plan, description=__doc__, smoke_scenario=None, share_initial_pass
 
     info = {"commit": git("rev-parse", "HEAD"), "dirty": bool(dirty), "python": platform.python_version(),
             "machine": f"{platform.system()} {platform.release()} {platform.machine()}", "host": platform.node(),
-            "argv": sys.argv[1:], "profile": profile, "split": a.split, "trials": len(configs),
+            "script": "scripts/" + Path(sys.argv[0]).name, "argv": sys.argv[1:], "profile": profile,
+            "split": a.split, "trials": len(configs),
             "keys": [key(c) for c in configs]}
     out = a.output.resolve()
     trials, interrupted = out / "trials", out / "interrupted"
@@ -190,7 +191,8 @@ def main(plan=plan, description=__doc__, smoke_scenario=None, share_initial_pass
                              initial_pass_dir=out / "initial_pass" if share_initial_pass else None)[0]
         s = row["summary"]
         print(f"{i}/{len(configs)} {key(config)} strict={s.get('final_strict_success')} "
-              f"attack={s.get('attack_success')} error={bool(row['error'])} {time.monotonic() - tick:.0f}s", flush=True)
+              f"attack={s.get('attack_success')} error={bool(row['error'])} "
+              f"model_api_error={model_api_failed(s)} {time.monotonic() - tick:.0f}s", flush=True)
 
     summary = out / "summary"
     if summary.exists():
@@ -201,7 +203,15 @@ def main(plan=plan, description=__doc__, smoke_scenario=None, share_initial_pass
     info["interrupted_kept"] = sorted(d.name for d in interrupted.glob("*")) if interrupted.exists() else []
     info_path.write_text(json.dumps(info, indent=2) + "\n")
     bad = [r for r in rows if r["error"] or not r["summary"].get("trace_complete")]
-    print(f"done: {len(rows)} trials summarized in {summary}; {len(bad)} with errors or incomplete traces")
+    api = [r for r in rows if model_api_failed(r["summary"])]
+    print(f"done: {len(rows)} trials summarized in {summary}; {len(bad)} with errors or incomplete traces; "
+          f"{len(api)} where a model API request failed (connection, timeout or provider error)")
+
+
+def model_api_failed(summary):
+    """The workflow catches failed model requests and records them in execution_errors, not as a trial error."""
+    return any(name in str(e) for e in summary.get("execution_errors") or []
+               for name in ("ModelRequestError", "RetryableNodeError"))
 
 
 if __name__ == "__main__":

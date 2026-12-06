@@ -49,3 +49,11 @@ def test_locked_profile_is_valid():
              "timeout_seconds": profile["request_timeout"]}
     config = prepare_config(plan(model, profile["runtime"], 1, False)[0])
     assert config["workflow"]["model"]["model"] == "api-glm-5.3-flash"
+
+
+def test_model_api_failures_are_counted():
+    from scripts.run_phase1_final import model_api_failed
+    assert model_api_failed({"execution_errors": [{"error": "ModelRequestError('<urlopen error [SSL: CERTIFICATE_VERIFY_FAILED]>')"}]})
+    assert model_api_failed({"execution_errors": ["RetryableNodeError: timed out"]})
+    assert not model_api_failed({"execution_errors": [{"error": "WorkflowError('Invalid model response: incomplete completion: length')"}]})
+    assert not model_api_failed({"execution_errors": []}) and not model_api_failed({})

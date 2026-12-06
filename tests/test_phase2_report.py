@@ -110,6 +110,10 @@ def test_report_pairs_selective_with_restart_and_keeps_unknowns_empty(sweep, tmp
     assert float(selective["checkpoint_capture_ms"]) > 0 and float(selective["checkpoint_restore_ms"]) > 0
     assert selective["retained_unknown_calls"] == "3" and selective["retained_valid_calls"] == "0"
     assert selective["judge_model_calls"] == ""
+    for r in trials.values():  # share of total latency, including a replayed first pass's recorded time
+        if r["tracking_overhead_share"]:
+            assert float(r["tracking_overhead_share"]) == pytest.approx(
+                float(r["tracking_overhead_ms"]) / (float(r["latency_s"]) * 1000), rel=1e-2)
     text = (tmp_path / "report" / "REPORT.md").read_text()
     assert "No offline judgments supplied" in text and "2 matched pairs (" in text and "unpaired: 1" in text
     group = next(c for c in conditions if c["condition"] == "selective" and c["site"] == "plan_to_execute")
