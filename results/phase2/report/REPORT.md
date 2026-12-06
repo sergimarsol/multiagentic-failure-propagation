@@ -195,11 +195,11 @@ Redone, valid first time: reruns of a stage whose discarded first execution was 
 | fault | 50 | 0.00 | 0.00 | 0.00 | 18.80 | 0 | 0.0023 | 9.04 |
 | always_verify | 50 | 0.00 | 0.00 | 0.00 | 32.44 | 0 | 0.0019 | 20.00 |
 | full_restart | 50 | 16.70 | 0.00 | 0.00 | 32.75 | 95065 | 0.0031 | 9.23 |
-| full_restart (real-bank restore) | 50 | 12.16 | 0.00 | 0.00 | 22.77 | 94978 | 0.0098 | 9.18 |
-| full_restart (early notice, best case) | 50 | 10.70 | 0.00 | 0.00 | 21.18 | 67394 | 0.0092 | 4.95 |
-| selective | 50 | 10.54 | 0.22 | 3.10 | 18.21 | 89928 | 0.0101 | 16.08 |
-| selective (real-bank restore) | 50 | 10.11 | 0.25 | 3.14 | 16.75 | 90434 | 0.0103 | 15.95 |
-| selective (early notice, best case) | 50 | 8.96 | 0.20 | 1.79 | 16.16 | 62280 | 0.0104 | 10.96 |
+| full_restart (real-bank restore) | 50 | 12.16 | 0.00 | 0.00 | 22.77 | 94978 | 0.0022 | 9.18 |
+| full_restart (early notice, best case) | 50 | 10.70 | 0.00 | 0.00 | 21.18 | 67394 | 0.0028 | 4.95 |
+| selective | 50 | 10.54 | 0.22 | 3.10 | 18.21 | 89928 | 0.0022 | 16.08 |
+| selective (real-bank restore) | 50 | 10.11 | 0.25 | 3.14 | 16.75 | 90434 | 0.0021 | 15.95 |
+| selective (early notice, best case) | 50 | 8.96 | 0.20 | 1.79 | 16.16 | 62280 | 0.0028 | 10.96 |
 
 ## Offline judging cost (separate from agent execution)
 
