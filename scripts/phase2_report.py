@@ -191,8 +191,9 @@ def trial_row(trial, judgments):
     row.update({k: round(v, 3) if v is not None else None for k, v in parts.items()},
                checkpoint_bytes=s.get("checkpoint_bytes"),
                tracking_overhead_ms=round(overhead, 3) if known else None,
-               tracking_overhead_share=round(overhead / s["total_latency_ms"], 5)
-                   if known and s.get("total_latency_ms") else None)
+               # share of the trial's latency, including the recorded time of a replayed first pass
+               tracking_overhead_share=round(overhead / (row["latency_s"] * 1000), 5)
+                   if known and row["latency_s"] else None)
     work = (s.get("work_breakdown") or {}).get("totals")
     calls = lambda key: work[key]["model_calls"] + work[key]["tool_calls"] if work else None
     both = lambda prefix: sum(calls(f"{prefix}_{v}") for v in ("valid", "invalid", "unknown")) if work else None
