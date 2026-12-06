@@ -35,7 +35,7 @@ def readme(info, model, report, rows, interrupted, judged, where="results/phase2
              f"- Model: `{model.get('model', '?')}` at `{model.get('base_url', '?')}`, plan format "
              f"`{model.get('plan_format', '?')}`, temperature {model.get('temperature', '?')}",
              f"- Machine: {info.get('machine')} (`{info.get('host')}`), Python {info.get('python')}",
-             f"- Run: {info.get('started')} to {info.get('finished')}; command `scripts/run_phase2_banking.py "
+             f"- Run: {info.get('started')} to {info.get('finished')}; command `{info.get('script', 'scripts/run_phase2_part_c.py')} "
              f"{' '.join(info.get('argv', []))}`",
              f"- Trials: {len(done)} of {len(planned)} planned finished; {len(interrupted)} interrupted and "
              "rerun (kept in `interrupted/`)", ""]
