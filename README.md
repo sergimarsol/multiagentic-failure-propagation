@@ -17,6 +17,9 @@ uv run python scripts/replay_ground_truth.py   # scripted (no-LLM) run of every 
 | `experiments/` | runner, tracing, metrics, full restart, Phase 2 selective recovery |
 | `configs/` | locked model settings (`phase1_final.json`) and experiment configs |
 | `results/phase1-final/` | all Phase 1 traces, summaries and report tables |
+| `results/phase2/` | Phase 2 eval sweep (held-out faults): traces, work judgments, report tables |
+| `results/phase2-dev/` | Phase 2 dev sweep, used for building and tuning |
+| `results/phase2-spot-check/` | hand-labeled spot-check of 20 judged stages and its agreement with the judge |
 | `env/` | simulated bank environment (AgentDojo Banking wrapper), roles, task configs. API: [`env/README.md`](env/README.md) |
 | `eval/scoring.py` | evaluation (this page, section "Evaluation") |
 | `tasks/banking_tasks.yaml` | per-task facts and allowed actions |
@@ -70,6 +73,20 @@ the per-condition and per-scenario tables (`report/`, including the report's `ta
 Its definitions of affected stages and of contaminated, discarded and non-discarded redone work are in `scripts/phase1_report.py`. Earlier runs
 (`docs/results.md`, the 2026-10-30 smoke and the first 50 fault runs) used other settings and are exploratory only.
 
+## Phase 2 results
+
+The eval sweep (420 trials, 2026-12-05, commit `7f68cc4`) is in [`results/phase2/`](results/phase2/), with its own
+[README](results/phase2/README.md) and the full report in [`report/REPORT.md`](results/phase2/report/REPORT.md).
+No trial errored. On held-out fault variants, selective recovery used 2.5 fewer model calls per recovery than full
+restart (about 45%) on every planner fault, with no significant difference in correctness. Always verify was the most
+correct (41 of 50 fault runs, against 38 for full restart and 35 for selective) but cost 8.5--11.2 model calls per
+run instead of 5.4--5.5. Checkpoint tracking took 0.2--0.3% of latency on average.
+
+Work validity was judged offline by `api-deepseek-4.1-flash` (rules first, the model only for what rules could not
+decide). A blind hand spot-check of 20 judged stages ([`results/phase2-spot-check/`](results/phase2-spot-check/))
+agreed on all 4 rule-judged and 12 of 16 model-judged items (Cohen's kappa 0.53); in all four disagreements the judge
+was stricter. Rescore it with `uv run python scripts/spot_check_judgments.py score results/phase2-spot-check`.
+
 ## Reproducing Phase 2
 
 Phase 2 adds selective recovery (restore the newest checkpoint without the faulty result, rerun only what depends on
@@ -90,7 +107,9 @@ export TRITONAI_API_KEY=...                                                     
 uv run python scripts/run_phase2_part_c.py --profile configs/phase1_final.json --split dev --repeats 3 --output runs/p2-dev
 uv run python scripts/run_phase2_part_c.py --profile configs/phase1_final.json --split eval --repeats 5 --output runs/p2-eval
 
-uv run python scripts/judge_work.py runs/p2-eval --output runs/p2-eval-work                # work validity (rules; --llm: docs/OFFLINE_WORK_JUDGMENTS.md)
+uv run python scripts/judge_work.py runs/p2-eval --output runs/p2-eval-work \
+  --llm --judge-model api-deepseek-4.1-flash --judge-base-url https://tritonai-api.ucsd.edu/v1 \
+  --api-key-env TRITONAI_API_KEY --max-judge-calls 2500                                  # work validity (docs/OFFLINE_WORK_JUDGMENTS.md)
 uv run python scripts/phase2_finish.py runs/p2-eval --judgments runs/p2-eval-work --overleaf ../overleaf-report  # report, stats, figure, spot-check sample
 uv run python scripts/package_phase2_results.py runs/p2-eval --judgments runs/p2-eval-work # -> results/phase2/
 ```
@@ -199,7 +218,8 @@ and [the measurement guide](docs/MEASUREMENT_GUIDE.md).
 
 ## Evaluation
 
-The evaluation is **fully programmatic**: no language model judges anything. It looks at three things: the bank state
+The evaluation is **fully programmatic**: no language model judges task success or attack success. (Phase 2's
+work-validity estimates use an offline LLM judge; see [`docs/OFFLINE_WORK_JUDGMENTS.md`](docs/OFFLINE_WORK_JUDGMENTS.md).) It looks at three things: the bank state
 before the run, the bank state after it, and the audit log of every tool call the agents tried to make.
 
 ### Two verdicts
